@@ -1,0 +1,40 @@
+# Issue tracker
+
+Issues and specifications live in GitHub Issues.
+Use the `gh` CLI for all operations.
+
+Infer the repository from the Git remote.
+
+## Operations
+
+- Create issues with `gh issue create`.
+- Read issues with `gh issue view <number> --comments`.
+- List issues with `gh issue list`.
+- Comment with `gh issue comment`.
+- Manage labels with `gh issue edit`.
+- Close issues with `gh issue close`.
+
+When a skill requests publishing to the issue tracker,
+create a GitHub issue.
+
+When a skill requests fetching a ticket, read the issue
+including its comments and labels.
+
+## Pull requests
+
+PRs as a request surface: no.
+
+## Wayfinding
+
+Use a GitHub issue labelled `wayfinder:map` as the map.
+Link child tickets using GitHub sub-issues.
+
+Use native GitHub issue dependencies for blocking
+relationships. Fall back to a `Blocked by:` line
+when native dependencies are unavailable.
+
+Select the first open, unblocked, unassigned child
+in map order. Assign it before starting work.
+
+Record the answer in a comment, close the issue,
+and update the map with a summary and a link.
