@@ -3,8 +3,6 @@
 A CLI for using [age](https://github.com/FiloSottile/age) with
 [Trezor](https://trezor.io/) via [SLIP-0011](https://github.com/satoshilabs/slips/blob/master/slip-0011.md).
 
-A security review is still pending. Keep the original file.
-
 ## Install
 
 Save `treage.py` on a trusted host. Install the official
@@ -117,8 +115,7 @@ at the requested path only after age succeeds.
 Device approval covers the supplied label and operation. The Trezor cannot
 verify which file the host uses. The host handles plaintext and the private
 identity in memory and can capture both if compromised. The metadata is
-unauthenticated. PKCS#7 only supplies padding. There has been no independent
-security audit.
+unauthenticated. PKCS#7 only supplies padding.
 
 Use a trusted directory and choose different output paths. Treage checks
 them before starting. Avoid changing the files or output paths until the
