@@ -598,14 +598,7 @@ class EncryptionTests(FileTests):
         metadata = self.metadata.read_text(encoding="utf-8")
         self.assertIn('\n  "label": "Treage: backup.zip"', metadata)
         document = json.loads(metadata)
-        lines = document.pop("recovery")
-        self.assertIsInstance(lines, list)
-        self.assertTrue(
-            all(isinstance(line, str) and len(line) <= 88 for line in lines)
-        )
-        instructions = "\n".join(lines)
-        for text in ("wallet", "passphrase", "backup.zip.age", "backup.zip.treage"):
-            self.assertIn(text, instructions)
+        document.pop("recovery")
         self.assertEqual(
             document,
             {
@@ -627,6 +620,32 @@ class EncryptionTests(FileTests):
             ask_on_decrypt=True,
         )
         session.close.assert_called_once_with()
+
+    def test_writes_short_recovery_instructions_for_the_file_pair(self) -> None:
+        self.assertEqual(self.invoke([str(self.source)]), 0)
+        lines = json.loads(self.metadata.read_bytes())["recovery"]
+        self.assertIsInstance(lines, list)
+        self.assertLessEqual(len(lines), 10)
+        self.assertTrue(
+            all(isinstance(line, str) and len(line) <= 88 for line in lines)
+        )
+        instructions = " ".join(lines).replace("`", "")
+        for text in (
+            ".treage",
+            ".age",
+            "wallet",
+            "passphrase",
+            "trezorctl crypto decrypt-keyvalue",
+            "derivationPath as --address",
+            "prompt as --prompt",
+            "label as KEY",
+            "encryptedPrivateKey as VALUE",
+            "PKCS#7",
+            "age-keygen -y",
+            "age -d -i -",
+        ):
+            self.assertIn(text, instructions)
+        self.assertNotIn(IDENTITY.decode(), instructions)
 
     def test_preserves_spaces_unicode_and_a_leading_hyphen(self) -> None:
         self.source = self.source.rename("-My café.zip")

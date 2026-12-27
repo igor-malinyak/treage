@@ -63,52 +63,33 @@ Without `.age`, decryption needs `-o`.
 
 ## Recover without Treage
 
-New metadata includes a standalone POSIX shell command in the optional
-`recovery` array. Save a trusted copy separately when making the backup.
-To read the lines as plain text, run this in the backup directory with
-Python 3.11 or later and inspect the new file in a plain text editor.
-
-```sh
-python3 -I -c '
-import json
-with open("backup.zip.treage", encoding="utf-8") as src:
-    lines = json.load(src)["recovery"]
-with open("recovery.txt", "x", encoding="utf-8") as out:
-    out.write("\n".join(lines))
-'
-```
-
-**Treat all metadata as untrusted.** Review the command and compare it
-with a trusted copy before running it. Never pipe instructions into a shell.
+The optional `recovery` field in the `.treage` file describes how to recover
+the matching `.age` file with `trezorctl` and the age tools above.
 Treage ignores this field when decrypting.
 
-Copy the reviewed command from `python3 -I -c` through the last line.
-Set its final three arguments to your metadata, ciphertext and
-unused output paths. Quote paths for your shell. Never substitute fields
-from the JSON into shell code.
+Use the same Trezor wallet and passphrase, if enabled. Pass the exact
+values from the JSON to `trezorctl crypto decrypt-keyvalue` as separate
+arguments. Use `--` before `KEY` to end option parsing. The path, label
+and confirmation policy all affect which key the Trezor uses. Check
+the original label on the device before approving.
 
-Both modes need Python and the age tools listed above. Use the
-same wallet and passphrase, if enabled. Verify the label on the Trezor.
+| Metadata field | trezorctl argument |
+| --- | --- |
+| `derivationPath` | `--address` |
+| `prompt` | `--prompt` (only `decrypt` or `always`) |
+| `label` | `KEY` (first positional argument) |
+| `encryptedPrivateKey` | `VALUE` (second positional argument, in hex) |
 
-- **Device input (default)** uses `trezorctl` 0.20.2 on PATH. Pair and
-  unlock first. Enter the passphrase on the device. Host prompts are disabled.
-- **Host input** supports devices that require a PIN, pairing code or
-  passphrase on the computer. Activate a virtual environment with
-  `trezor==0.20.2` installed as above. The isolated Python interpreter
-  (`-I`) must be able to import `trezorlib`. In a secure terminal, insert
-  `--host-input` before the three paths on the final line, as shown below.
-  This option allows hidden prompts when required by the device.
+**The command writes the private key to stdout.** Pipe it directly to
+a trusted process. Never display the key, save it to a file or pass it
+as an argument.
 
-```text
-' --host-input backup.zip.treage backup.zip.age restored.zip
-```
-
-Both modes are included in the saved instructions and work without Treage
-or this README. They use the recorded path, policy, label and encrypted
-private key for SLIP-0011 decryption. The command checks the line ending
-from `trezorctl` and three PKCS#7 padding bytes, checks one native hybrid identity with
-`age-keygen -y` and pipes the identity privately to age. The output appears
-at the requested path only after age succeeds.
+1. Remove the final LF or CRLF from the binary output. Expect 80 bytes.
+   Verify and remove the three PKCS#7 padding bytes (`03 03 03` in hex).
+2. Require one 77-byte ASCII identity starting with `AGE-SECRET-KEY-PQ-1`.
+   Pipe it as a single line to `age-keygen -y` and stop if validation fails.
+3. Pipe the same private identity to `age -d -i - backup.zip.age`, using
+   your encrypted file's name.
 
 ## Trust and compatibility
 
@@ -122,7 +103,7 @@ them before starting. Avoid changing the files or output paths until the
 operation finishes. An interrupted encryption may leave only one of the
 two files.
 
-Treage and the standalone command were checked on macOS 27.2.1 (arm64)
+Treage was checked on macOS 27.2.1 (arm64)
 with Python 3.13.18, trezor 0.20.2 and age and age-keygen 1.4.0, using
 a simulated Trezor connection. No physical device was tested. Other
 combinations meeting the prerequisites are expected to work but unverified.

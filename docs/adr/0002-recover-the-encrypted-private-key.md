@@ -26,11 +26,13 @@ because both confirmation flags affect the key.
 
 ## Recovery instructions
 
-The optional `recovery` field is for the person recovering the file.
-Treage never executes its contents. Aim for a ready-to-run command that
-works without Treage, followed by a brief explanation. Finalize the command
-and wording during implementation.
+The optional `recovery` field contains short English instructions for
+manual recovery with `trezorctl`, `age-keygen` and `age`. Map the stored
+fields to the exact `trezorctl` arguments. Keep the field text-only.
+Embedding a script would duplicate the decryption logic in every backup
+and require users to review executable code from untrusted metadata.
+Treage ignores this field when decrypting.
 
 The recovery pipeline must validate and remove PKCS#7 padding and pass a
 single valid hybrid identity to age through a pipe without displaying the
-private key. Keep the decrypted output only after age exits successfully.
+private key.
