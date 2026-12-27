@@ -11,6 +11,8 @@ error handling and safety checks even when they take a few more lines.
   `UPPER_CASE` for constants and `camelCase` for JSON fields.
 - Annotate function parameters and return types, including `-> None`.
   Leave implicit `self` and `cls` unannotated.
+- Prefer one parameter per line in multiline function signatures.
+  Closely related parameters may share a line.
 - Prefer small functions and straightforward control flow. Introduce a class,
   abstraction or dependency only when it simplifies a concrete use case.
 - Make the flow of secret data easy to trace. Keep secrets out of command
