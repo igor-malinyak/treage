@@ -185,6 +185,15 @@ class RecoveryTests(FileTests):
         )
         return diagnostic
 
+    def test_metadata_limit_is_one_mib(self) -> None:
+        data = self.metadata.read_bytes().ljust(1024 * 1024)
+        self.metadata.write_bytes(data + b" ")
+        self.assert_failure()
+        self.subprocess_run.assert_not_called()
+        self.metadata.write_bytes(data)
+        self.recover()
+        self.assertEqual(self.output.read_bytes(), b"plaintext")
+
     def test_rejects_untrusted_fields_before_device_access(self) -> None:
         for field, value in [
             ("prompt", "never"),

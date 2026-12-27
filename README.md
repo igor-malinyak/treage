@@ -61,7 +61,7 @@ python3 treage.py --decrypt archive.bin -m keys/archive.treage -o restored.zip
 Treage refuses paths already occupied by files or links at startup.
 Without `-m`, it replaces the final `.age` on the ciphertext path with
 `.treage`, or appends `.treage` if absent.
-Without `.age`, decryption needs `-o`. Metadata is limited to 64 KiB.
+Without `.age`, decryption needs `-o`.
 
 ## Recover without Treage
 

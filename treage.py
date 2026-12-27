@@ -13,11 +13,11 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import IO
+from typing import IO, Literal
 from unicodedata import normalize
 
 DERIVATION_PATH = "m/10011'/0'"
-MAX_METADATA_BYTES = 64 * 1024
+MAX_METADATA_BYTES = 1024 * 1024
 HYBRID_IDENTITY = re.compile(rb"AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58}")
 # A 77-byte identity always needs three bytes of PKCS#7 padding.
 PADDING = b"\x03" * 3
@@ -58,8 +58,8 @@ try:
         sys.exit("Choose an unused output path.")
     stage = "Reading metadata"
     with meta.open("rb") as f:
-        metadata = f.read(65537)
-    if len(metadata) > 65536:
+        metadata = f.read(1024 * 1024 + 1)
+    if len(metadata) > 1024 * 1024:
         raise ValueError
     m = json.loads(metadata.decode())
     path, policy = m["derivationPath"], m["prompt"]
@@ -247,8 +247,13 @@ def _passphrase() -> str:
     return first
 
 
-def _slip11(
-    value: bytes, path: str, label: str, *, decrypt: bool, ask_on_encrypt: bool = False
+def _call_trezor(
+    operation: Literal["encrypt", "decrypt"],
+    value: bytes,
+    path: str,
+    label: str,
+    *,
+    ask_on_encrypt: bool = False,
 ) -> bytes:
     try:
         from trezorlib import client, exceptions, misc, tools
@@ -280,8 +285,12 @@ def _slip11(
             ) as device,
             closing(get_session(device, passphrase_callback=_passphrase)) as session,
         ):
-            operation = misc.decrypt_keyvalue if decrypt else misc.encrypt_keyvalue
-            return operation(
+            match operation:
+                case "encrypt":
+                    cipher = misc.encrypt_keyvalue
+                case "decrypt":
+                    cipher = misc.decrypt_keyvalue
+            return cipher(
                 session,
                 tools.parse_path(path),
                 label,
@@ -389,6 +398,37 @@ def _metadata_path(ciphertext: Path) -> Path:
     return ciphertext.with_name(ciphertext.name.removesuffix(".age") + ".treage")
 
 
+def _read_metadata(metadata: Path) -> tuple[bytes, str, str, str]:
+    with metadata.open("rb") as stream:
+        raw = stream.read(MAX_METADATA_BYTES + 1)
+    if len(raw) > MAX_METADATA_BYTES:
+        raise TreageError("Oversized metadata. Select a .treage file up to 1 MiB.")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise TreageError("Invalid metadata. Check the UTF-8 JSON file.") from exc
+    if not isinstance(document, dict):
+        raise TreageError("Expected a JSON object in the metadata file.")
+    version = document.get("version")
+    if type(version) is not int or version != 1:
+        raise TreageError("Unsupported metadata version. Expected version 1.")
+    prompt = document.get("prompt")
+    if prompt not in ("decrypt", "always"):
+        raise TreageError("Invalid metadata prompt. Expected 'decrypt' or 'always'.")
+    label = document.get("label")
+    if not isinstance(label, str) or not re.fullmatch(r"[^\x00\ud800-\udfff]+", label):
+        raise TreageError(
+            "Invalid metadata label. Expected nonempty Unicode text without NUL."
+        )
+    path = document.get("derivationPath")
+    if not isinstance(path, str) or not _valid_derivation_path(path):
+        raise TreageError("Invalid metadata derivationPath. Check the BIP-32 path.")
+    key = document.get("encryptedPrivateKey")
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{160}", key):
+        raise TreageError("Invalid encryptedPrivateKey. Expected 160 hex digits.")
+    return bytes.fromhex(key), path, label, prompt
+
+
 def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> None:
     if plaintext is None:
         name = source.name.removesuffix(".age")
@@ -401,35 +441,9 @@ def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> Non
         raise TreageError(f"Select a regular metadata file at {str(metadata)!r}.")
     if source.samefile(metadata):
         raise TreageError("Choose different paths for ciphertext and metadata.")
-    with metadata.open("rb") as stream:
-        raw = stream.read(MAX_METADATA_BYTES + 1)
-    if len(raw) > MAX_METADATA_BYTES:
-        raise TreageError("Oversized metadata. Select a .treage file up to 64 KiB.")
-    try:
-        document = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise TreageError("Invalid metadata. Check the UTF-8 JSON file.") from exc
-    if (
-        not isinstance(document, dict)
-        or type(document.get("version")) is not int
-        or document["version"] != 1
-        or document.get("prompt") not in ("decrypt", "always")
-        or not isinstance(document.get("label"), str)
-        or not document["label"]
-        or "\x00" in document["label"]
-        or re.search(r"[\ud800-\udfff]", document["label"])
-        or not isinstance(document.get("derivationPath"), str)
-        or not _valid_derivation_path(document["derivationPath"])
-        or not isinstance(document.get("encryptedPrivateKey"), str)
-        or not re.fullmatch(r"[0-9a-fA-F]{160}", document["encryptedPrivateKey"])
-    ):
-        raise TreageError("Invalid metadata. Select a valid v1 .treage file.")
-    padded = _slip11(
-        bytes.fromhex(document["encryptedPrivateKey"]),
-        document["derivationPath"],
-        document["label"],
-        decrypt=True,
-        ask_on_encrypt=document["prompt"] == "always",
+    encrypted, path, label, prompt = _read_metadata(metadata)
+    padded = _call_trezor(
+        "decrypt", encrypted, path, label, ask_on_encrypt=prompt == "always"
     )
     if (
         not isinstance(padded, bytes)
@@ -441,14 +455,17 @@ def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> Non
         ["age-keygen", "-y"],
         identity=identity,
         stdout=subprocess.DEVNULL,
-        advice="Check the wallet, metadata and age version.",
+        advice="Could not verify the recovered identity. Check wallet and metadata.",
     )
     with _temporary_output(plaintext.parent) as data:
         _run_age(
             ["age", "-d", "-i", "-", str(source.absolute())],
             identity=identity,
             stdout=data,
-            advice="Check the wallet and file pair. The data may be damaged.",
+            advice=(
+                "Check that the encrypted file and metadata match. "
+                "The encrypted file may be damaged."
+            ),
         )
         _publish((data, plaintext))
 
@@ -477,7 +494,7 @@ def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> No
             identity=identity,
             stdout=data,
         )
-        encrypted = _slip11(identity + PADDING, DERIVATION_PATH, label, decrypt=False)
+        encrypted = _call_trezor("encrypt", identity + PADDING, DERIVATION_PATH, label)
         if len(encrypted) != 80 or identity in encrypted:
             raise TreageError(
                 "Invalid encrypted private key. Check your Trezor and retry."
@@ -510,11 +527,24 @@ def main(argv: list[str] | None = None) -> int:
         prog="treage", description=__doc__, allow_abbrev=False
     )
     parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
-    operation = parser.add_mutually_exclusive_group()
-    operation.add_argument(
-        "-e", "--encrypt", action="store_true", help="encrypt (default)"
+    operations = parser.add_mutually_exclusive_group()
+    operations.add_argument(
+        "-e",
+        "--encrypt",
+        dest="operation",
+        action="store_const",
+        const=_encrypt,
+        help="encrypt (default)",
     )
-    operation.add_argument("-d", "--decrypt", action="store_true", help="decrypt")
+    operations.add_argument(
+        "-d",
+        "--decrypt",
+        dest="operation",
+        action="store_const",
+        const=_decrypt,
+        help="decrypt",
+    )
+    parser.set_defaults(operation=_encrypt)
     parser.add_argument(
         "-o", "--output", type=_file_path, help="ciphertext or plaintext destination"
     )
@@ -529,10 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not args.file.is_file():
             raise TreageError("Select an existing regular file.")
-        if args.decrypt:
-            _decrypt(args.file, args.output, args.metadata)
-        else:
-            _encrypt(args.file, args.output, args.metadata)
+        args.operation(args.file, args.output, args.metadata)
     except OSError as exc:
         print(
             f"treage: {_io_reason(exc)}. Cannot read or write files. "

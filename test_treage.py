@@ -254,18 +254,22 @@ class DecryptionTests(FileTests):
                     else:
                         document[field] = value
                     self.metadata.write_text(json.dumps(document), encoding="utf-8")
-                    self.assert_failure("metadata")
+                    self.assert_failure(field)
+                    if value == "\udfff":
+                        self.assertIn("Unicode", self.err.getvalue())
                     self.device.client.get_default_client.assert_not_called()
                     self.subprocess_run.assert_not_called()
 
-    def test_rejects_malformed_or_oversized_metadata_before_device_access(self) -> None:
-        for data in [
-            b"{",
-            b"[]",
-            b"\xff",
-            b"[" * 2000,
-            self.metadata.read_bytes().ljust(65537),
-        ]:
+    def test_metadata_limit_is_one_mib(self) -> None:
+        data = self.metadata.read_bytes().ljust(1024 * 1024)
+        self.metadata.write_bytes(data + b" ")
+        self.assert_failure("1 MiB")
+        self.device.client.get_default_client.assert_not_called()
+        self.metadata.write_bytes(data)
+        self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
+
+    def test_rejects_malformed_metadata_before_device_access(self) -> None:
+        for data in [b"{", b"[]", b"\xff", b"[" * 2000]:
             with self.subTest(size=len(data)):
                 self.metadata.write_bytes(data)
                 self.assert_failure("metadata")
@@ -298,7 +302,8 @@ class DecryptionTests(FileTests):
             raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
 
         self.subprocess_run.side_effect = reject
-        self.assert_failure("wallet")
+        self.assert_failure("recovered identity")
+        self.assertIn("wallet", self.err.getvalue())
 
     def test_failed_age_discards_partial_plaintext_and_reports_possible_damage(
         self,
@@ -310,8 +315,9 @@ class DecryptionTests(FileTests):
             return result
 
         self.subprocess_run.side_effect = fail
-        self.assert_failure("damaged")
-        self.assertIn("pair", self.err.getvalue())
+        self.assert_failure("encrypted file may be damaged")
+        self.assertIn("encrypted file and metadata match", self.err.getvalue())
+        self.assertNotIn("wallet", self.err.getvalue())
         self.assertNotIn("passphrase", self.err.getvalue())
 
     def test_cleanup_failure_preserves_age_error_and_warns_about_plaintext(
@@ -342,9 +348,11 @@ class DecryptionTests(FileTests):
         rename.assert_called_once()
 
     def test_conflicting_operations_are_usage_errors(self) -> None:
-        with self.assertRaises(SystemExit) as exit:
-            self.invoke(["-d", str(self.ciphertext.absolute()), "--encrypt"])
-        self.assertEqual(exit.exception.code, 2)
+        for first, last in [("-d", "--encrypt"), ("-e", "--decrypt")]:
+            with self.subTest(first=first):
+                with self.assertRaises(SystemExit) as exit:
+                    self.invoke([first, str(self.ciphertext.absolute()), last])
+                self.assertEqual(exit.exception.code, 2)
         self.device.client.get_default_client.assert_not_called()
         self.subprocess_run.assert_not_called()
 
@@ -375,9 +383,7 @@ class DecryptionTests(FileTests):
         self.assertIn("metadata", self.err.getvalue())
         self.device.client.get_default_client.assert_not_called()
 
-    def test_refusal_or_disconnect_releases_the_session_without_exposing_secrets(
-        self,
-    ) -> None:
+    def test_refusal_or_disconnect_releases_the_session(self) -> None:
         for error, message in [
             (Cancelled, "cancel"),
             (KeyboardInterrupt, "cancel"),
@@ -414,7 +420,7 @@ class DecryptionTests(FileTests):
             self.device.client.get_default_client.side_effect = USBErrorNoDevice(
                 IDENTITY
             )
-            self.assert_failure("connection")
+            self.assert_failure("USB connection")
         self.device.client.get_default_session.assert_not_called()
         self.subprocess_run.assert_not_called()
 
