@@ -117,9 +117,10 @@ class RecoveryTests(FileTests):
 
         client.get_default_session.side_effect = open_session
         self.device.misc.decrypt_keyvalue.side_effect = decrypt
-        answers = ["pair", "456", "synthetic passphrase", "synthetic passphrase"]
+        answers = ["pair", "dfg", "synthetic passphrase", "synthetic passphrase"]
         with patch("getpass.getpass", side_effect=answers), self.assertNoLogs():
             self.recover("--host-input")
+        self.assertIn("PIN layout", self.err.getvalue())
         self.device.misc.decrypt_keyvalue.assert_called_once_with(
             session,
             self.device.tools.parse_path.return_value,

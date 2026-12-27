@@ -82,13 +82,23 @@ try:
         from getpass import getpass, GetPassWarning
         from warnings import catch_warnings
         from trezorlib import client, exceptions, misc, tools
+        from trezorlib.cli.ui import PIN_MATRIX_DESCRIPTION, ClickUI
 
         if not hasattr(client, "get_default_session"):
             raise ImportError
 
+        def pin(_: object) -> str:
+            print(PIN_MATRIX_DESCRIPTION, file=sys.stderr)
+            entry = getpass("Please enter current PIN: ")
+            if fullmatch("[ertdfgcvb]+", entry):
+                return entry.translate(str.maketrans("ertdfgcvb", "789456123"))
+            if not fullmatch("[1-9]+", entry):
+                sys.exit("Use only PIN positions from one layout.")
+            return entry
+
         def passphrase() -> str:
-            first = getpass("Wallet passphrase (empty for standard wallet): ")
-            if first != getpass("Confirm wallet passphrase: "):
+            first = getpass("Passphrase required: ")
+            if first != getpass("Confirm your passphrase: "):
                 sys.exit("Passphrases do not match.")
             return first
 
@@ -99,9 +109,9 @@ try:
                 catch_warnings(action="error", category=GetPassWarning),
                 client.get_default_client(
                     "Treage",
-                    pin_callback=lambda _: getpass("PIN positions (789/456/123): "),
-                    code_entry_callback=lambda: getpass("Trezor pairing code: "),
-                    button_callback=lambda _: print("Check your Trezor."),
+                    pin_callback=pin,
+                    code_entry_callback=lambda: getpass("Enter code from Trezor: "),
+                    button_callback=ClickUI().button_request,
                 ) as device,
                 closing(client.get_default_session(
                     device, passphrase_callback=passphrase
@@ -227,14 +237,12 @@ def _hidden_input(prompt: str) -> str:
         with warnings.catch_warnings(action="error", category=getpass.GetPassWarning):
             return getpass.getpass(prompt)
     except (getpass.GetPassWarning, EOFError) as exc:
-        raise TreageError(
-            "Cannot read hidden input. Run Treage in a secure terminal."
-        ) from exc
+        raise TreageError("Hidden input unavailable. Use a secure terminal.") from exc
 
 
 def _passphrase() -> str:
-    first = _hidden_input("Wallet passphrase (empty for standard wallet): ")
-    if first != _hidden_input("Confirm wallet passphrase: "):
+    first = _hidden_input("Passphrase required: ")
+    if first != _hidden_input("Confirm your passphrase: "):
         raise TreageError("Passphrases do not match. Try again.")
     return first
 
@@ -244,10 +252,20 @@ def _slip11(
 ) -> bytes:
     try:
         from trezorlib import client, exceptions, misc, tools
+        from trezorlib.cli.ui import PIN_MATRIX_DESCRIPTION, ClickUI
 
         get_session = client.get_default_session
     except (ImportError, AttributeError) as exc:
         raise TreageError("Install trezor 0.20.2 in this Python environment.") from exc
+
+    def pin(_: object) -> str:
+        print(PIN_MATRIX_DESCRIPTION, file=sys.stderr)
+        entry = _hidden_input("Please enter current PIN: ")
+        if re.fullmatch("[ertdfgcvb]+", entry):
+            return entry.translate(str.maketrans("ertdfgcvb", "789456123"))
+        if not re.fullmatch("[1-9]+", entry):
+            raise TreageError("Use only PIN positions from one layout.")
+        return entry
 
     # trezorlib's packet logging can include the padded private key.
     previous_level = logging.root.manager.disable
@@ -256,11 +274,9 @@ def _slip11(
         with (
             client.get_default_client(
                 "Treage",
-                pin_callback=lambda _: _hidden_input(
-                    "PIN positions (789 / 456 / 123): "
-                ),
-                code_entry_callback=lambda: _hidden_input("Trezor pairing code: "),
-                button_callback=lambda _: print("Check your Trezor.", file=sys.stderr),
+                pin_callback=pin,
+                code_entry_callback=lambda: _hidden_input("Enter code from Trezor: "),
+                button_callback=ClickUI().button_request,
             ) as device,
             closing(get_session(device, passphrase_callback=_passphrase)) as session,
         ):

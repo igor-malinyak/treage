@@ -58,7 +58,9 @@ class FileTests(unittest.TestCase):
         self.device.exceptions.TrezorException = DeviceError
         self.device.exceptions.Cancelled = Cancelled
         self.device.misc.encrypt_keyvalue.return_value = b"\xba" * 80
-        self.enterContext(patch.dict("sys.modules", trezorlib=self.device))
+        self.ui = MagicMock(PIN_MATRIX_DESCRIPTION="PIN layout")
+        modules = {"trezorlib": self.device, "trezorlib.cli.ui": self.ui}
+        self.enterContext(patch.dict("sys.modules", modules))
         self.fail_age = False
         self.expected_key = IDENTITY
         self.key = b"# created: test\r\n" + IDENTITY + b"\r\n"
@@ -741,18 +743,45 @@ class EncryptionTests(FileTests):
 
     def test_prompts_for_pin_and_confirms_host_passphrase(self) -> None:
         def unlock(*args: Any, **kwargs: Any) -> MagicMock:
-            pin = self.device.client.get_default_client.call_args.kwargs["pin_callback"]
-            self.assertEqual(pin(object()), "123")
+            callbacks = self.device.client.get_default_client.call_args.kwargs
+            self.assertEqual(callbacks["pin_callback"](object()), "123")
+            self.assertEqual(callbacks["code_entry_callback"](), "654321")
             self.assertEqual(kwargs["passphrase_callback"](), "wallet")
             return MagicMock()
 
         self.device.client.get_default_session.side_effect = unlock
-        with patch("getpass.getpass", side_effect=["123", "wallet", "wallet"]):
-            self.assertEqual(self.invoke(["--", str(self.source)]), 0)
-        with patch("getpass.getpass", side_effect=["123", "wallet", "wrong"]):
-            self.metadata.unlink()
-            self.ciphertext.unlink()
+        answers = ["cvb", "654321", "wallet", "wallet"]
+        with patch("getpass.getpass", side_effect=answers) as prompt:
+            self.assertEqual(self.invoke([str(self.source)]), 0)
+        self.assertIn("PIN layout", self.err.getvalue())
+        self.assertEqual(
+            [call.args[0] for call in prompt.call_args_list],
+            [
+                "Please enter current PIN: ",
+                "Enter code from Trezor: ",
+                "Passphrase required: ",
+                "Confirm your passphrase: ",
+            ],
+        )
+        self.metadata.unlink()
+        self.ciphertext.unlink()
+        with patch("getpass.getpass", side_effect=["123", "654321", "wallet", "wrong"]):
             self.assert_failure("match")
+
+    def test_invalid_pin_positions_never_reach_the_device(self) -> None:
+        def unlock(*args: Any, **kwargs: Any) -> None:
+            callbacks = self.device.client.get_default_client.call_args.kwargs
+            callbacks["pin_callback"](object())
+            self.fail("Accepted invalid PIN positions")
+
+        self.device.client.get_default_session.side_effect = unlock
+        for entry in ("", "0", "1cv", "xyz"):
+            with (
+                self.subTest(entry=entry),
+                patch("getpass.getpass", return_value=entry),
+            ):
+                self.assert_failure("PIN positions")
+        self.device.misc.encrypt_keyvalue.assert_not_called()
 
     def test_no_fallback_when_hidden_input_is_unavailable(self) -> None:
         def insecure_input(prompt: str) -> str:
