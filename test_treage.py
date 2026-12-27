@@ -41,7 +41,7 @@ class Cancelled(DeviceError):
     pass
 
 
-class EncryptionTests(unittest.TestCase):
+class FileTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(chdir(directory))
@@ -69,6 +69,254 @@ class EncryptionTests(unittest.TestCase):
             stream.truncate()
         return treage.main(args)
 
+    def process(
+        self, args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        raise AssertionError(args)
+
+
+class DecryptionTests(FileTests):
+    def setUp(self) -> None:
+        super().setUp()
+        self.source.unlink()
+        self.ciphertext.write_bytes(b"ciphertext")
+        self.document: dict[str, object] = {
+            "version": 1,
+            "derivationPath": "m/10011'/0'",
+            "label": "Treage: original.zip",
+            "encryptedPrivateKey": "ba" * 80,
+            "prompt": "decrypt",
+        }
+        self.metadata.write_text(json.dumps(self.document), encoding="utf-8")
+        self.device.misc.decrypt_keyvalue.return_value = IDENTITY + b"\x03" * 3
+
+    def process(
+        self, args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        self.assertEqual(kwargs["input"], IDENTITY + b"\n")
+        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertNotIn(IDENTITY.decode(), str(kwargs.get("env")))
+        self.assertTrue(kwargs["check"])
+        if args[0] == "age-keygen":
+            self.assertEqual(args, ["age-keygen", "-y"])
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            return subprocess.CompletedProcess(args, 0)
+        self.assertEqual(
+            args, ["age", "-d", "-i", "-", str(self.ciphertext.absolute())]
+        )
+        self.assertFalse(self.source.exists())
+        self.assertEqual(os.fstat(kwargs["stdout"].fileno()).st_mode & 0o077, 0)
+        kwargs["stdout"].write(b"plaintext")
+        return subprocess.CompletedProcess(args, 0)
+
+    def test_recovers_renamed_pair_after_confirming_the_original_label(self) -> None:
+        self.assertEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.assertEqual(self.source.read_bytes(), b"plaintext")
+        self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
+        self.assertEqual(json.loads(self.metadata.read_bytes()), self.document)
+        self.device.tools.parse_path.assert_called_once_with("m/10011'/0'")
+        session = self.device.client.get_default_session.return_value
+        self.device.misc.decrypt_keyvalue.assert_called_once_with(
+            session,
+            self.device.tools.parse_path.return_value,
+            "Treage: original.zip",
+            b"\xba" * 80,
+            ask_on_encrypt=False,
+            ask_on_decrypt=True,
+        )
+        session.close.assert_called_once_with()
+        self.assertNotIn(IDENTITY.decode(), self.err.getvalue() + self.out.getvalue())
+        for path in Path(".").iterdir():
+            self.assertNotIn(IDENTITY, path.read_bytes())
+
+    def test_manual_metadata_preserves_both_flags_and_ignores_instructions(
+        self,
+    ) -> None:
+        self.document.update(
+            derivationPath="m/123'/1h/4",
+            label="  Кошелек 🔑  ",
+            encryptedPrivateKey="BA" * 80,
+            prompt="always",
+            recovery=["exit 1"],
+            extra={"future": True},
+        )
+        self.metadata.write_text(json.dumps(self.document), encoding="utf-8")
+        self.assertEqual(self.invoke([str(self.ciphertext.absolute()), "--decrypt"]), 0)
+        self.assertEqual(self.source.read_bytes(), b"plaintext")
+        self.device.tools.parse_path.assert_called_once_with("m/123'/1h/4")
+        self.device.misc.decrypt_keyvalue.assert_called_once_with(
+            self.device.client.get_default_session.return_value,
+            self.device.tools.parse_path.return_value,
+            "  Кошелек 🔑  ",
+            b"\xba" * 80,
+            ask_on_encrypt=True,
+            ask_on_decrypt=True,
+        )
+
+    def assert_failure(self, message: str) -> None:
+        metadata = self.metadata.read_bytes()
+        self.assertNotEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.assertIn(message, self.err.getvalue())
+        self.assertNotIn(IDENTITY.decode(), self.err.getvalue() + self.out.getvalue())
+        self.assertEqual(self.metadata.read_bytes(), metadata)
+        self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
+        self.assertCountEqual(Path(".").iterdir(), [self.metadata, self.ciphertext])
+
+    def test_rejects_invalid_fields_before_contacting_the_device(self) -> None:
+        for field, invalid in {
+            "prompt": ["never", "encrypt", "other", [], None],
+            "version": [True, 1.0, "1", 2],
+            "label": [42, "", "bad\x00label", "\udfff"],
+            "derivationPath": [
+                [],
+                "",
+                "m/",
+                "m/-1'",
+                "m/2147483648",
+                "m/1//2",
+                "m/1x",
+                "m" + "/1" * 256,
+            ],
+            "encryptedPrivateKey": [9, "ab" * 79, "ab" * 81, "zz" * 80, "ba " * 80],
+        }.items():
+            for value in [*invalid, ...]:
+                with self.subTest(field=field, value=value):
+                    document = self.document.copy()
+                    if value is ...:
+                        del document[field]
+                    else:
+                        document[field] = value
+                    self.metadata.write_text(json.dumps(document), encoding="utf-8")
+                    self.assert_failure("metadata")
+                    self.device.client.get_default_client.assert_not_called()
+                    self.subprocess_run.assert_not_called()
+
+    def test_rejects_malformed_or_oversized_metadata_before_device_access(self) -> None:
+        for data in [
+            b"{",
+            b"[]",
+            b"\xff",
+            b"[" * 2000,
+            self.metadata.read_bytes().ljust(65537),
+        ]:
+            with self.subTest(size=len(data)):
+                self.metadata.write_bytes(data)
+                self.assert_failure("metadata")
+                self.device.client.get_default_client.assert_not_called()
+
+    def test_rejects_invalid_padding_or_identity_before_starting_a_process(
+        self,
+    ) -> None:
+        for padded in [
+            None,
+            b"",
+            IDENTITY,
+            IDENTITY + b"\x03\x00\x03",
+            IDENTITY + b"\x03" * 4,
+            IDENTITY + b"\n" + IDENTITY + b"\x03" * 3,
+            b"AGE-SECRET-KEY-1" + b"Q" * 61 + b"\x03" * 3,
+            b"AGE-PLUGIN-FAKE-1" + b"Q" * 60 + b"\x03" * 3,
+            IDENTITY[:-1] + b"\xff\x03\x03\x03",
+            IDENTITY[:-1] + b"B\x03\x03\x03",
+        ]:
+            with self.subTest(padded=padded):
+                self.device.misc.decrypt_keyvalue.return_value = padded
+                self.assert_failure("wallet")
+                self.subprocess_run.assert_not_called()
+
+    def test_bad_checksum_never_reaches_age(self) -> None:
+        def reject(args: list[str], **kwargs: Any) -> None:
+            self.assertEqual(args, ["age-keygen", "-y"])
+            self.process(args, **kwargs)
+            raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
+
+        self.subprocess_run.side_effect = reject
+        self.assert_failure("wallet")
+
+    def test_failed_age_discards_partial_plaintext_and_reports_possible_damage(
+        self,
+    ) -> None:
+        def fail(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            result = self.process(args, **kwargs)
+            if args[0] == "age":
+                raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
+            return result
+
+        self.subprocess_run.side_effect = fail
+        self.assert_failure("damaged")
+        self.assertIn("pair", self.err.getvalue())
+        self.assertNotIn("passphrase", self.err.getvalue())
+
+    def test_conflicting_operations_are_usage_errors(self) -> None:
+        with self.assertRaises(SystemExit) as exit:
+            self.invoke(["-d", str(self.ciphertext.absolute()), "--encrypt"])
+        self.assertEqual(exit.exception.code, 2)
+        self.device.client.get_default_client.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+    def test_existing_plaintext_or_link_prevents_device_access(self) -> None:
+        self.source.write_bytes(b"original")
+        args = ["-d", "--", str(self.ciphertext)]
+        self.assertNotEqual(self.invoke(args), 0)
+        self.assertEqual(self.source.read_bytes(), b"original")
+        self.source.unlink()
+        self.source.symlink_to("missing")
+        self.assertNotEqual(self.invoke(args), 0)
+        self.assertEqual(self.source.readlink(), Path("missing"))
+        self.device.client.get_default_client.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+    def test_requires_usable_default_paths_and_regular_metadata(self) -> None:
+        self.metadata.unlink()
+        for name in ["backup", "backup.gpg", ".age", "..age", "...age"]:
+            source = Path(name)
+            source.touch()
+            self.assertNotEqual(self.invoke(["-d", name]), 0)
+            self.assertIn(".age", self.err.getvalue())
+        args = ["-d", "--", str(self.ciphertext)]
+        self.assertNotEqual(self.invoke(args), 0)
+        self.assertIn("metadata", self.err.getvalue())
+        self.metadata.mkdir()
+        self.assertNotEqual(self.invoke(args), 0)
+        self.assertIn("metadata", self.err.getvalue())
+        self.device.client.get_default_client.assert_not_called()
+
+    def test_refusal_or_disconnect_releases_the_session_without_exposing_secrets(
+        self,
+    ) -> None:
+        for error, message in [
+            (Cancelled, "cancel"),
+            (KeyboardInterrupt, "cancel"),
+            (DeviceError, "Trezor"),
+            (OSError, "connection"),
+            (EOFError, "connection"),
+        ]:
+            with self.subTest(error=error):
+                self.device.misc.decrypt_keyvalue.side_effect = error(IDENTITY)
+                self.assert_failure(message)
+                session = self.device.client.get_default_session.return_value
+                session.close.assert_called_once_with()
+                self.device.client.get_default_client.return_value.__exit__.assert_called_once()
+                self.device.reset_mock()
+                self.subprocess_run.assert_not_called()
+
+    def test_webusb_disconnect_while_opening_hides_device_diagnostics(self) -> None:
+        class USBError(Exception):
+            pass
+
+        class USBErrorNoDevice(USBError):
+            pass
+
+        with patch.dict("sys.modules", usb1=MagicMock(USBError=USBError)):
+            self.device.client.get_default_client.side_effect = USBErrorNoDevice(
+                IDENTITY
+            )
+            self.assert_failure("connection")
+        self.device.client.get_default_session.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+
+class EncryptionTests(FileTests):
     def process(
         self, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
