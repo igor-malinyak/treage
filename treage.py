@@ -21,6 +21,94 @@ HYBRID_IDENTITY = re.compile(rb"AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58}")
 # A 77-byte identity always needs three bytes of PKCS#7 padding.
 PADDING = b"\x03" * 3
 
+RECOVERY = r"""Treat this text as untrusted. Verify the command against a trusted copy.
+Use both backup.zip.treage and backup.zip.age with the same Trezor wallet.
+Pair and unlock first. Enter the same passphrase on the device if enabled.
+Check the original label before approving. Host prompts are disabled.
+Use a trusted POSIX shell and a private directory supporting hard links.
+Put Python 3.11+, trezorctl 0.20.2, age and age-keygen 1.3.0+ on PATH.
+The command reads the recorded SLIP-0011 settings and encrypted private key.
+It checks the padding and pipes one hybrid identity to age-keygen and age.
+Adjust only the final three paths (metadata, ciphertext, new output).
+python3 -I -c '
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from re import fullmatch
+from subprocess import run, PIPE, DEVNULL, CalledProcessError
+
+stage = "Reading metadata"
+try:
+    meta, data, target = map(Path, sys.argv[1:])
+    if not meta.is_file() or not data.is_file() or meta.samefile(data):
+        sys.exit("Select two different regular input files.")
+    if os.path.lexists(target):
+        sys.exit("Choose an unused output path.")
+    with meta.open("rb") as f:
+        metadata = f.read(65537)
+    if len(metadata) > 65536:
+        raise ValueError
+    m = json.loads(metadata.decode())
+    path, policy = m["derivationPath"], m["prompt"]
+    label, value = m["label"], m["encryptedPrivateKey"]
+    parts = [] if path == "m" else path.removeprefix("m/").split("/")
+    if (type(m["version"]) is not int or m["version"] != 1
+        or policy not in ("decrypt", "always") or len(parts) > 255
+        or any(not fullmatch(r"-[0-9]{1,10}|[0-9]{1,10}[\x27h]?", p)
+               or int(p.strip("-h\x27")) >= 2**31 for p in parts)
+        or not fullmatch(r"[^\x00\ud800-\udfff]+", label)
+        or not fullmatch("[0-9a-fA-F]{160}", value)):
+        raise ValueError
+
+    stage = "trezorctl"
+    for name in ("PASSPHRASE", "TREZOR_SESSION_ID"):
+        os.environ.pop(name, None)
+    cmd = ["trezorctl", "crypto", "decrypt-keyvalue",
+           "--address=" + path, "--prompt=" + policy, "--", label, value]
+    raw = run(cmd, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL, check=True).stdout
+    match = fullmatch(rb"(AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58})\x03{3}\r?\n", raw)
+    if not match:
+        sys.exit("Invalid identity or padding. Check wallet and metadata.")
+    key = match[1] + b"\n"
+    stage = "age-keygen"
+    run(["age-keygen", "-y"], input=key, stdout=DEVNULL, stderr=DEVNULL, check=True)
+    stage = "Creating temporary file"
+    directory = target.parent.resolve(strict=True)
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+        try:
+            stage = "age"
+            run(["age", "-d", "-i", "-", str(data.absolute())],
+                input=key, stdout=out, stderr=DEVNULL, check=True)
+            stage = "Publishing output"
+            out.flush()
+            os.fsync(out.fileno())
+            if not os.path.samestat(os.lstat(out.name), os.fstat(out.fileno())):
+                sys.exit("Temporary file changed. Use a trusted directory.")
+            os.link(out.name, target)
+            if not os.path.samestat(target.lstat(), os.fstat(out.fileno())):
+                sys.exit("Output changed. Use a trusted directory.")
+        finally:
+            if os.path.samestat(os.lstat(out.name), os.fstat(out.fileno())):
+                os.unlink(out.name)
+except CalledProcessError as exc:
+    tool = exc.cmd[0]
+    hint = {"trezorctl": "Check the connection, pairing and device approval.",
+            "age-keygen": "Check the wallet, metadata and age version.",
+            "age": "Check the file pair and output space."}
+    sys.exit(f"{tool} failed with status {exc.returncode}. {hint[tool]}")
+except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    sys.exit("Check the v1 metadata file and the three paths.")
+except OSError as exc:
+    reason = f"Errno {exc.errno}" if exc.errno is not None else "I/O error"
+    sys.exit(f"{stage} failed ({reason}). Check PATH, permissions and disk space.")
+except RuntimeError:
+    sys.exit("Check the output directory for a symlink loop.")
+except KeyboardInterrupt:
+    sys.exit("Recovery cancelled.")
+' backup.zip.treage backup.zip.age restored.zip""".splitlines()
+
 
 class TreageError(Exception):
     """A diagnostic safe to display to the user."""
@@ -294,6 +382,7 @@ def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> No
                 "label": label,
                 "encryptedPrivateKey": encrypted.hex(),
                 "prompt": "decrypt",
+                "recovery": RECOVERY,
             },
             ensure_ascii=False,
             indent=2,

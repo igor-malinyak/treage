@@ -522,8 +522,18 @@ class EncryptionTests(FileTests):
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         metadata = self.metadata.read_text(encoding="utf-8")
         self.assertIn('\n  "label": "Treage: -My архив.zip"', metadata)
+        document = json.loads(metadata)
+        lines = document.pop("recovery")
+        self.assertIsInstance(lines, list)
+        self.assertTrue(
+            all(isinstance(line, str) and len(line) <= 88 for line in lines)
+        )
+        instructions = "\n".join(lines)
+        for text in ("wallet", "passphrase", "backup.zip.age", "backup.zip.treage"):
+            self.assertIn(text, instructions)
+        self.assertNotIn(self.source.name, instructions)
         self.assertEqual(
-            json.loads(metadata),
+            document,
             {
                 "version": 1,
                 "derivationPath": "m/10011'/0'",
