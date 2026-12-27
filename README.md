@@ -83,20 +83,31 @@ with open("recovery.txt", "x", encoding="utf-8") as out:
 with a trusted copy before running it. Never pipe instructions into a shell.
 Treage ignores this field when decrypting.
 
-The standalone command needs the same age tools, Python, hard links and
-`trezorctl` 0.20.2 on PATH. Installing `trezor` as above provides `trezorctl`.
-Pair and unlock the Trezor first. This command disables host prompts and
-requires on-device passphrase entry if enabled. Use Treage instead if
-you need host prompts. Select the same wallet and verify the device label.
-
 Copy the reviewed command from `python3 -I -c` through the last line.
-Adjust only its final three arguments to your metadata, ciphertext and
+Set its final three arguments to your metadata, ciphertext and
 unused output paths. Quote paths for your shell. Never substitute fields
 from the JSON into shell code.
 
-The command passes the recorded path, policy, label and encrypted private
-key to `trezorctl crypto decrypt-keyvalue`. It checks the line ending and
-three PKCS#7 padding bytes, checks one native hybrid identity with
+Both modes need Python, the age tools and hard links as above. Use the
+same wallet and passphrase, if enabled. Verify the label on the Trezor.
+
+- **Device input (default)** uses `trezorctl` 0.20.2 on PATH. Pair and
+  unlock first. Enter the passphrase on the device. Host prompts are disabled.
+- **Host input** supports devices that require a PIN, pairing code or
+  passphrase on the computer. Activate a virtual environment with
+  `trezor==0.20.2` installed as above. The isolated Python interpreter
+  (`-I`) must be able to import `trezorlib`. In a secure terminal, insert
+  `--host-input` before the three paths on the final line, as shown below.
+  This option allows hidden prompts when required by the device.
+
+```text
+' --host-input backup.zip.treage backup.zip.age restored.zip
+```
+
+Both modes are included in the saved instructions and work without Treage
+or this README. They use the recorded path, policy, label and encrypted
+private key for SLIP-0011 decryption. The command checks the line ending
+from `trezorctl` and three PKCS#7 padding bytes, checks one native hybrid identity with
 `age-keygen -y` and pipes the identity privately to age. The output appears
 at the requested path only after age succeeds.
 

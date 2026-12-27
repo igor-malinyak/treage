@@ -23,13 +23,15 @@ PADDING = b"\x03" * 3
 
 RECOVERY = r"""Treat this text as untrusted. Verify the command against a trusted copy.
 Use both backup.zip.treage and backup.zip.age with the same Trezor wallet.
-Pair and unlock first. Enter the same passphrase on the device if enabled.
-Check the original label before approving. Host prompts are disabled.
+Use the same passphrase if enabled. Verify the original label before approval.
+By default, pair and unlock first and enter the passphrase on the device.
+For hidden host prompts, activate a Python venv with trezor 0.20.2 installed.
+In a secure terminal, insert --host-input before the final three paths.
 Use a trusted POSIX shell and a private directory supporting hard links.
 Put Python 3.11+, trezorctl 0.20.2, age and age-keygen 1.3.0+ on PATH.
 The command reads the recorded SLIP-0011 settings and encrypted private key.
 It checks the padding and pipes one hybrid identity to age-keygen and age.
-Adjust only the final three paths (metadata, ciphertext, new output).
+Set the final three paths (metadata, ciphertext, new output).
 python3 -I -c '
 import json
 import os
@@ -41,7 +43,8 @@ from subprocess import run, PIPE, DEVNULL, CalledProcessError
 
 stage = "Reading metadata"
 try:
-    meta, data, target = map(Path, sys.argv[1:])
+    host = len(sys.argv) == 5 and sys.argv[1] == "--host-input"
+    meta, data, target = map(Path, sys.argv[2:] if host else sys.argv[1:])
     if not meta.is_file() or not data.is_file() or meta.samefile(data):
         sys.exit("Select two different regular input files.")
     if os.path.lexists(target):
@@ -62,13 +65,60 @@ try:
         or not fullmatch("[0-9a-fA-F]{160}", value)):
         raise ValueError
 
-    stage = "trezorctl"
+    stage = "Trezor" if host else "trezorctl"
     for name in ("PASSPHRASE", "TREZOR_SESSION_ID"):
         os.environ.pop(name, None)
-    cmd = ["trezorctl", "crypto", "decrypt-keyvalue",
-           "--address=" + path, "--prompt=" + policy, "--", label, value]
-    raw = run(cmd, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL, check=True).stdout
-    match = fullmatch(rb"(AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58})\x03{3}\r?\n", raw)
+    if host:
+        import logging
+        from contextlib import closing
+        from getpass import getpass, GetPassWarning
+        from warnings import catch_warnings
+        from trezorlib import client, exceptions, misc, tools
+
+        if not hasattr(client, "get_default_session"):
+            raise ImportError
+
+        def passphrase() -> str:
+            first = getpass("Wallet passphrase (empty for standard wallet): ")
+            if first != getpass("Confirm wallet passphrase: "):
+                sys.exit("Passphrases do not match.")
+            return first
+
+        previous = logging.root.manager.disable
+        try:
+            logging.disable(logging.CRITICAL)
+            with (
+                catch_warnings(action="error", category=GetPassWarning),
+                client.get_default_client(
+                    "Treage",
+                    pin_callback=lambda _: getpass("PIN positions (789/456/123): "),
+                    code_entry_callback=lambda: getpass("Trezor pairing code: "),
+                    button_callback=lambda _: print("Check your Trezor."),
+                ) as device,
+                closing(client.get_default_session(
+                    device, passphrase_callback=passphrase
+                )) as session,
+            ):
+                raw = misc.decrypt_keyvalue(
+                    session, tools.parse_path(path), label, bytes.fromhex(value),
+                    ask_on_encrypt=policy == "always", ask_on_decrypt=True,
+                )
+        except (GetPassWarning, EOFError):
+            sys.exit("Hidden input unavailable. Use a secure terminal.")
+        except getattr(sys.modules.get("usb1"), "USBError", ()):
+            sys.exit("Check the Trezor USB connection.")
+        except (exceptions.TrezorException, OSError, RuntimeError, ValueError):
+            sys.exit("Check the Trezor connection, PIN and wallet.")
+        finally:
+            logging.disable(previous)
+    else:
+        cmd = ["trezorctl", "crypto", "decrypt-keyvalue",
+               "--address=" + path, "--prompt=" + policy, "--", label, value]
+        raw = run(cmd, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL, check=True).stdout
+        if raw[80:] not in (b"\n", b"\r\n"):
+            sys.exit("Unexpected trezorctl output. Check the tool version.")
+        raw = raw[:80]
+    match = fullmatch(rb"(AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58})\x03{3}", raw)
     if not match:
         sys.exit("Invalid identity or padding. Check wallet and metadata.")
     key = match[1] + b"\n"
@@ -77,6 +127,7 @@ try:
     stage = "Creating temporary file"
     directory = target.parent.resolve(strict=True)
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+        published = False
         try:
             stage = "age"
             run(["age", "-d", "-i", "-", str(data.absolute())],
@@ -89,9 +140,18 @@ try:
             os.link(out.name, target)
             if not os.path.samestat(target.lstat(), os.fstat(out.fileno())):
                 sys.exit("Output changed. Use a trusted directory.")
+            published = True
         finally:
-            if os.path.samestat(os.lstat(out.name), os.fstat(out.fileno())):
-                os.unlink(out.name)
+            try:
+                if os.path.samestat(os.lstat(out.name), os.fstat(out.fileno())):
+                    os.unlink(out.name)
+            except OSError:
+                warning = "Cleanup failed. Temporary plaintext may remain."
+                print(warning, file=sys.stderr)
+                if published:
+                    sys.exit("Output created. Check the private directory.")
+except ImportError:
+    sys.exit("Activate a virtual environment with trezor 0.20.2 installed.")
 except CalledProcessError as exc:
     tool = exc.cmd[0]
     hint = {"trezorctl": "Check the connection, pairing and device approval.",
@@ -101,7 +161,7 @@ except CalledProcessError as exc:
 except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
     sys.exit("Check the v1 metadata file and the three paths.")
 except OSError as exc:
-    reason = f"Errno {exc.errno}" if exc.errno is not None else "I/O error"
+    reason = f"Errno {exc.errno}" if type(exc.errno) is int else "I/O error"
     sys.exit(f"{stage} failed ({reason}). Check PATH, permissions and disk space.")
 except RuntimeError:
     sys.exit("Check the output directory for a symlink loop.")

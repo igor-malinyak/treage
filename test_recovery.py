@@ -1,7 +1,10 @@
+import getpass
 import json
+import logging
 import os
 import shlex
 import subprocess
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -29,10 +32,17 @@ class RecoveryTests(FileTests):
         self.output = Path("restored.zip")
         self.result = IDENTITY + b"\x03\x03\x03\n"
         self.subprocess_run.reset_mock()
+        self.device.reset_mock()
         self.subprocess_run.side_effect = self.process
 
-    def recover(self) -> None:
-        args = ["-c", str(self.metadata), str(self.ciphertext), str(self.output)]
+    def recover(self, *options: str) -> None:
+        args = [
+            "-c",
+            *options,
+            str(self.metadata),
+            str(self.ciphertext),
+            str(self.output),
+        ]
         with (
             patch("sys.argv", args),
             patch.dict(
@@ -90,9 +100,81 @@ class RecoveryTests(FileTests):
         for file in Path(".").iterdir():
             self.assertNotIn(IDENTITY, file.read_bytes())
 
-    def assert_failure(self) -> str:
+    def test_host_input_uses_hidden_callbacks_and_closes_session(self) -> None:
+        client = self.device.client
+        session = client.get_default_session.return_value
+
+        def open_session(device: Any, **kwargs: Any) -> Any:
+            callbacks = client.get_default_client.call_args.kwargs
+            self.assertEqual(callbacks["code_entry_callback"](), "pair")
+            self.assertEqual(callbacks["pin_callback"](None), "456")
+            self.assertEqual(kwargs["passphrase_callback"](), "synthetic passphrase")
+            return session
+
+        def decrypt(*args: Any, **kwargs: Any) -> bytes:
+            logging.getLogger("trezorlib").error(IDENTITY.decode())
+            return IDENTITY + b"\x03\x03\x03"
+
+        client.get_default_session.side_effect = open_session
+        self.device.misc.decrypt_keyvalue.side_effect = decrypt
+        answers = ["pair", "456", "synthetic passphrase", "synthetic passphrase"]
+        with patch("getpass.getpass", side_effect=answers), self.assertNoLogs():
+            self.recover("--host-input")
+        self.device.misc.decrypt_keyvalue.assert_called_once_with(
+            session,
+            self.device.tools.parse_path.return_value,
+            self.document["label"],
+            b"\xba" * 80,
+            ask_on_encrypt=False,
+            ask_on_decrypt=True,
+        )
+        session.close.assert_called_once_with()
+        self.assertEqual(self.output.read_bytes(), b"plaintext")
+        self.assertNotIn(
+            "synthetic passphrase", self.out.getvalue() + self.err.getvalue()
+        )
+        self.assertNotIn(
+            "synthetic passphrase", str(self.subprocess_run.call_args_list)
+        )
+
+    def test_raw_device_output_cannot_include_a_carriage_return(self) -> None:
+        self.device.misc.decrypt_keyvalue.return_value = IDENTITY + b"\x03\x03\x03\r"
+        self.assertIn("padding", self.assert_failure("--host-input"))
+        self.subprocess_run.assert_not_called()
+
+    def test_unavailable_hidden_input_stops_before_echo_or_empty_fallback(self) -> None:
+        def fallback(prompt: str) -> str:
+            warnings.warn("Echo enabled", getpass.GetPassWarning, stacklevel=2)
+            self.fail("Reached visible input")
+
+        def open_session(device: Any, **kwargs: Any) -> None:
+            kwargs["passphrase_callback"]()
+
+        self.device.client.get_default_session.side_effect = open_session
+        with patch("getpass.getpass", side_effect=fallback):
+            self.assertIn("terminal", self.assert_failure("--host-input"))
+        self.device.misc.decrypt_keyvalue.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+    def test_old_trezorlib_reports_the_required_version_before_device_access(
+        self,
+    ) -> None:
+        del self.device.client.get_default_session
+        self.assertIn("trezor 0.20.2", self.assert_failure("--host-input"))
+        self.device.client.get_default_client.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+    def test_host_device_error_hides_non_numeric_errno_and_closes_session(self) -> None:
+        self.device.misc.decrypt_keyvalue.side_effect = OSError(
+            IDENTITY.decode(), "device failure"
+        )
+        self.assertIn("Trezor", self.assert_failure("--host-input"))
+        self.device.client.get_default_session.return_value.close.assert_called_once()
+        self.subprocess_run.assert_not_called()
+
+    def assert_failure(self, *options: str) -> str:
         with self.assertRaises(SystemExit) as error:
-            self.recover()
+            self.recover(*options)
         self.assertTrue(error.exception.code)
         diagnostic = str(error.exception) + self.err.getvalue() + self.out.getvalue()
         self.assertNotIn(IDENTITY.decode(), diagnostic)
@@ -153,6 +235,37 @@ class RecoveryTests(FileTests):
                 self.assertIn("17", diagnostic)
                 self.assertNotIn(self.document["encryptedPrivateKey"], diagnostic)
                 self.assertEqual(self.subprocess_run.call_args.args[0][0], tool)
+
+    def test_age_failure_survives_failed_plaintext_cleanup(self) -> None:
+        def fail(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            result = self.process(args, **kwargs)
+            if args[0] == "age":
+                raise subprocess.CalledProcessError(17, args, stderr=IDENTITY)
+            return result
+
+        self.subprocess_run.side_effect = fail
+        denied = PermissionError(13, IDENTITY.decode(), self.source)
+        with (
+            patch("os.unlink", side_effect=denied),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            self.recover()
+        self.assertIn("age failed with status 17", str(exc.exception))
+        self.assertIn("plaintext", self.err.getvalue())
+        self.assertNotIn(IDENTITY.decode(), str(exc.exception) + self.err.getvalue())
+        self.assertFalse(self.output.exists())
+
+    def test_cleanup_failure_after_publication_returns_failure(self) -> None:
+        denied = PermissionError(13, IDENTITY.decode(), self.source)
+        with (
+            patch("os.unlink", side_effect=denied),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            self.recover()
+        self.assertTrue(exc.exception.code)
+        self.assertIn("plaintext", self.err.getvalue())
+        self.assertNotIn(IDENTITY.decode(), str(exc.exception) + self.err.getvalue())
+        self.assertEqual(self.output.read_bytes(), b"plaintext")
 
     def test_missing_tool_identifies_the_failed_stage_without_paths(self) -> None:
         self.subprocess_run.side_effect = [
