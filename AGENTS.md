@@ -16,6 +16,10 @@ This is a single-context project with a root `CONTEXT.md`
 and architecture decision records in `docs/adr/`.
 See `docs/agents/domain.md`.
 
+### Python
+
+Before writing or reviewing Python, read [Python conventions](docs/agents/python.md).
+
 ## Commits
 
 - Start the subject with the GitHub issue number, as in `#42 add device detection`.
