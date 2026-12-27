@@ -21,8 +21,8 @@ python3 treage.py --help
 
 Activate this environment in each new shell. Treage imports `trezorlib`
 directly, so a separate pipx installation of `trezorctl` alone is insufficient.
-Connect a Trezor with SLIP-0011 support. Use a secure terminal and a private
-directory on a filesystem that supports hard links.
+Connect a Trezor with SLIP-0011 support. Use a secure terminal and a
+private directory.
 
 ## Encrypt and back up
 
@@ -58,8 +58,9 @@ For example, after moving and renaming the pair, run
 python3 treage.py --decrypt archive.bin -m keys/archive.treage -o restored.zip
 ```
 
-Treage refuses existing destinations. Without `-m`, it replaces the final
-`.age` on the ciphertext path with `.treage`, or appends `.treage` if absent.
+Treage refuses paths already occupied by files or links at startup.
+Without `-m`, it replaces the final `.age` on the ciphertext path with
+`.treage`, or appends `.treage` if absent.
 Without `.age`, decryption needs `-o`. Metadata is limited to 64 KiB.
 
 ## Recover without Treage
@@ -88,7 +89,7 @@ Set its final three arguments to your metadata, ciphertext and
 unused output paths. Quote paths for your shell. Never substitute fields
 from the JSON into shell code.
 
-Both modes need Python, the age tools and hard links as above. Use the
+Both modes need Python and the age tools listed above. Use the
 same wallet and passphrase, if enabled. Verify the label on the Trezor.
 
 - **Device input (default)** uses `trezorctl` 0.20.2 on PATH. Pair and
@@ -119,12 +120,10 @@ identity in memory and can capture both if compromised. The metadata is
 unauthenticated. PKCS#7 only supplies padding. There has been no independent
 security audit.
 
-Use a trusted directory. Keep other processes from changing the input,
-temporary files or destinations during use. During encryption Treage publishes the
-two files with separate hard links. An abrupt stop can leave just one file.
-On a handled failure, Treage checks file ownership by device and inode
-before removing its links. Another process can still replace a file between
-that check and removal.
+Use a trusted directory and choose different output paths. Treage checks
+them before starting. Avoid changing the files or output paths until the
+operation finishes. An interrupted encryption may leave only one of the
+two files.
 
 Treage and the standalone command were checked on macOS 27.2.1 (arm64)
 with Python 3.13.18, trezor 0.20.2 and age and age-keygen 1.4.0, using

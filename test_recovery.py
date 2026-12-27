@@ -20,7 +20,7 @@ class RecoveryTests(FileTests):
             subprocess.CompletedProcess([], 0, stdout=self.key),
             subprocess.CompletedProcess([], 0),
         ]
-        self.assertEqual(self.invoke(["--", str(self.source)]), 0)
+        self.assertEqual(self.invoke([str(self.source)]), 0)
         self.document = json.loads(self.metadata.read_bytes())
         lines = treage.RECOVERY
         self.assertEqual(self.document["recovery"], lines)
@@ -255,17 +255,9 @@ class RecoveryTests(FileTests):
         self.assertNotIn(IDENTITY.decode(), str(exc.exception) + self.err.getvalue())
         self.assertFalse(self.output.exists())
 
-    def test_cleanup_failure_after_publication_returns_failure(self) -> None:
-        denied = PermissionError(13, IDENTITY.decode(), self.source)
-        with (
-            patch("os.unlink", side_effect=denied),
-            self.assertRaises(SystemExit) as exc,
-        ):
-            self.recover()
-        self.assertTrue(exc.exception.code)
-        self.assertIn("plaintext", self.err.getvalue())
-        self.assertNotIn(IDENTITY.decode(), str(exc.exception) + self.err.getvalue())
-        self.assertEqual(self.output.read_bytes(), b"plaintext")
+    def test_rename_failure_discards_temporary_plaintext(self) -> None:
+        with patch("os.rename", side_effect=self.fail_rename_after_close):
+            self.assertIn("Publishing output", self.assert_failure())
 
     def test_missing_tool_identifies_the_failed_stage_without_paths(self) -> None:
         self.subprocess_run.side_effect = [
@@ -301,23 +293,13 @@ class RecoveryTests(FileTests):
         self.assertTrue(Path(output.name).parent.samefile("safe"))
         self.assertEqual(Path("safe/result").read_bytes(), b"plaintext")
 
-    def test_replaced_temporary_file_is_neither_published_nor_removed(self) -> None:
-        def replace(
-            args: list[str], **kwargs: Any
-        ) -> subprocess.CompletedProcess[bytes]:
-            result = self.process(args, **kwargs)
-            if args[0] == "age":
-                temp = Path(kwargs["stdout"].name)
-                temp.unlink()
-                temp.write_bytes(b"unrelated")
-            return result
-
-        self.subprocess_run.side_effect = replace
-        with self.assertRaises(SystemExit):
-            self.recover()
-        temp = Path(self.subprocess_run.call_args.kwargs["stdout"].name)
-        self.assertEqual(temp.read_bytes(), b"unrelated")
-        self.assertFalse(self.output.exists())
+    def test_output_check_error_identifies_the_path_check(self) -> None:
+        denied = PermissionError(13, IDENTITY.decode(), self.output)
+        with patch.object(Path, "lstat", side_effect=denied):
+            diagnostic = self.assert_failure()
+        self.assertIn("Checking output path", diagnostic)
+        self.assertNotIn("Reading metadata", diagnostic)
+        self.subprocess_run.assert_not_called()
 
     def test_checks_input_files_and_output_before_requesting_the_key(self) -> None:
         self.output.symlink_to("missing")
@@ -329,11 +311,3 @@ class RecoveryTests(FileTests):
         with self.assertRaises(SystemExit):
             self.recover()
         self.subprocess_run.assert_not_called()
-
-    def test_output_replaced_at_publication_is_reported_and_preserved(self) -> None:
-        def replace(source: str, target: Path) -> None:
-            target.write_bytes(b"other")
-
-        with patch("os.link", side_effect=replace), self.assertRaises(SystemExit):
-            self.recover()
-        self.assertEqual(self.output.read_bytes(), b"other")

@@ -48,10 +48,10 @@ class FileTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(chdir(directory))
-        self.source = Path("-My архив.zip")
+        self.source = Path("backup.zip")
         self.source.write_bytes(b"source")
-        self.ciphertext = Path("-My архив.zip.age")
-        self.metadata = Path("-My архив.zip.treage")
+        self.ciphertext = Path("backup.zip.age")
+        self.metadata = Path("backup.zip.treage")
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
         self.device = MagicMock()
@@ -72,6 +72,12 @@ class FileTests(unittest.TestCase):
             stream.truncate()
         return treage.main(args)
 
+    def fail_rename_after_close(self, temp: str | Path, destination: Path) -> None:
+        output = self.subprocess_run.call_args.kwargs["stdout"]
+        self.assertTrue(output.closed)
+        self.assertEqual(Path(temp), Path(output.name))
+        raise PermissionError(errno.EACCES, IDENTITY.decode(), destination)
+
     def process(
         self, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
@@ -85,7 +91,7 @@ class DecryptionTests(FileTests):
         other = Path("other")
         other.mkdir()
         (other / "link").symlink_to("../safe/child", target_is_directory=True)
-        args = ["-d", "-o", "other/link/../restored", "--", str(self.ciphertext)]
+        args = ["-d", "-o", "other/link/../restored", str(self.ciphertext)]
         self.assertEqual(self.invoke(args), 0)
         self.assertEqual((safe / "restored").read_bytes(), b"plaintext")
         stdout = self.subprocess_run.call_args.kwargs["stdout"]
@@ -103,8 +109,8 @@ class DecryptionTests(FileTests):
     def test_rejects_metadata_pointing_to_the_ciphertext(self) -> None:
         self.ciphertext.write_bytes(self.metadata.read_bytes())
         self.metadata.unlink()
-        self.metadata.hardlink_to(self.ciphertext)
-        self.assertNotEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.metadata.symlink_to(self.ciphertext)
+        self.assertNotEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
         self.assertIn("different", self.err.getvalue())
         self.device.client.get_default_client.assert_not_called()
         self.assertFalse(self.source.exists())
@@ -119,8 +125,8 @@ class DecryptionTests(FileTests):
     def test_restore_renamed_pair_from_separate_directories(self) -> None:
         Path("data").mkdir()
         Path("keys").mkdir()
-        self.ciphertext = self.ciphertext.rename("data/копия.bin")
-        metadata = self.metadata.rename("keys/ключи")
+        self.ciphertext = self.ciphertext.rename("data/copy.bin")
+        metadata = self.metadata.rename("keys/metadata")
         args = [
             "-d",
             "--metadata",
@@ -169,7 +175,7 @@ class DecryptionTests(FileTests):
         return subprocess.CompletedProcess(args, 0)
 
     def test_recovers_renamed_pair_after_confirming_the_original_label(self) -> None:
-        self.assertEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
         self.assertEqual(self.source.read_bytes(), b"plaintext")
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         self.assertEqual(json.loads(self.metadata.read_bytes()), self.document)
@@ -193,7 +199,7 @@ class DecryptionTests(FileTests):
     ) -> None:
         self.document.update(
             derivationPath="m/123'/1h/4",
-            label="  Кошелек 🔑  ",
+            label="  Wallet 🔑  ",
             encryptedPrivateKey="BA" * 80,
             prompt="always",
             recovery=["exit 1"],
@@ -206,7 +212,7 @@ class DecryptionTests(FileTests):
         self.device.misc.decrypt_keyvalue.assert_called_once_with(
             self.device.client.get_default_session.return_value,
             self.device.tools.parse_path.return_value,
-            "  Кошелек 🔑  ",
+            "  Wallet 🔑  ",
             b"\xba" * 80,
             ask_on_encrypt=True,
             ask_on_decrypt=True,
@@ -214,7 +220,7 @@ class DecryptionTests(FileTests):
 
     def assert_failure(self, message: str) -> None:
         metadata = self.metadata.read_bytes()
-        self.assertNotEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.assertNotEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
         self.assertIn(message, self.err.getvalue())
         self.assertNotIn(IDENTITY.decode(), self.err.getvalue() + self.out.getvalue())
         self.assertEqual(self.metadata.read_bytes(), metadata)
@@ -316,31 +322,22 @@ class DecryptionTests(FileTests):
             return result
 
         self.subprocess_run.side_effect = fail
-        for operation in ("unlink", "lstat"):
-            with self.subTest(operation=operation):
-                error = PermissionError(errno.EACCES, IDENTITY.decode())
-                with patch.object(Path, operation, side_effect=error):
-                    self.assertNotEqual(
-                        self.invoke(["-d", "--", str(self.ciphertext)]), 0
-                    )
-                diagnostic = self.err.getvalue()
-                self.assertIn("age failed with status 17", diagnostic)
-                self.assertIn("temporary file", diagnostic)
-                self.assertIn("plaintext", diagnostic)
-                self.assertNotIn(IDENTITY.decode(), diagnostic)
-                self.assertFalse(self.source.exists())
-                remaining = Path(self.subprocess_run.call_args.kwargs["stdout"].name)
-                self.assertEqual(remaining.read_bytes(), b"plaintext")
-                remaining.unlink()
-
-    def test_cleanup_failure_after_publication_returns_an_error(self) -> None:
         error = PermissionError(errno.EACCES, IDENTITY.decode())
         with patch.object(Path, "unlink", side_effect=error):
-            self.assertNotEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
-        self.assertEqual(self.source.read_bytes(), b"plaintext")
-        self.assertIn("temporary file", self.err.getvalue())
-        self.assertIn("plaintext", self.err.getvalue())
-        self.assertNotIn(IDENTITY.decode(), self.err.getvalue())
+            self.assertNotEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
+        diagnostic = self.err.getvalue()
+        self.assertIn("age failed with status 17", diagnostic)
+        self.assertIn("treage: Temporary file cleanup failed", diagnostic)
+        self.assertIn("plaintext", diagnostic)
+        self.assertNotIn(IDENTITY.decode(), diagnostic)
+        self.assertFalse(self.source.exists())
+        remaining = Path(self.subprocess_run.call_args.kwargs["stdout"].name)
+        self.assertEqual(remaining.read_bytes(), b"plaintext")
+
+    def test_rename_failure_discards_temporary_plaintext(self) -> None:
+        with patch("os.rename", side_effect=self.fail_rename_after_close) as rename:
+            self.assert_failure("write")
+        rename.assert_called_once()
 
     def test_conflicting_operations_are_usage_errors(self) -> None:
         with self.assertRaises(SystemExit) as exit:
@@ -351,7 +348,7 @@ class DecryptionTests(FileTests):
 
     def test_existing_plaintext_or_link_prevents_device_access(self) -> None:
         self.source.write_bytes(b"original")
-        args = ["-d", "--", str(self.ciphertext)]
+        args = ["-d", str(self.ciphertext)]
         self.assertNotEqual(self.invoke(args), 0)
         self.assertEqual(self.source.read_bytes(), b"original")
         self.source.unlink()
@@ -368,7 +365,7 @@ class DecryptionTests(FileTests):
             source.touch()
             self.assertNotEqual(self.invoke(["-d", name]), 0)
             self.assertIn(".age", self.err.getvalue())
-        args = ["-d", "--", str(self.ciphertext)]
+        args = ["-d", str(self.ciphertext)]
         self.assertNotEqual(self.invoke(args), 0)
         self.assertIn("metadata", self.err.getvalue())
         self.metadata.mkdir()
@@ -423,7 +420,7 @@ class DecryptionTests(FileTests):
 class EncryptionTests(FileTests):
     def test_missing_destination_directory_named_like_a_tool(self) -> None:
         for tool, name in [("age", "x"), ("age-keygen", "y")]:
-            args = ["-o", f"{tool}/x", "-m", name, "--", str(self.source)]
+            args = ["-o", f"{tool}/x", "-m", name, str(self.source)]
             self.assertNotEqual(self.invoke(args), 0)
             self.assertIn("write", self.err.getvalue())
             self.assertNotIn("PATH", self.err.getvalue())
@@ -432,7 +429,7 @@ class EncryptionTests(FileTests):
     def test_symlink_loop_in_destination_leaves_no_files(self) -> None:
         loop = Path("loop")
         loop.symlink_to(loop, target_is_directory=True)
-        args = ["-m", "loop/metadata", "--", str(self.source)]
+        args = ["-m", "loop/metadata", str(self.source)]
         self.assertNotEqual(self.invoke(args), 0)
         self.assertCountEqual(Path(".").iterdir(), [self.source, loop])
         self.assertEqual(self.source.read_bytes(), b"source")
@@ -450,7 +447,7 @@ class EncryptionTests(FileTests):
         link.symlink_to("missing")
         for path in (self.source, link):
             for flag in ("--output", "--metadata"):
-                args = [flag, str(path.absolute()), "--", str(self.source)]
+                args = [flag, str(path.absolute()), str(self.source)]
                 self.assertNotEqual(self.invoke(args), 0)
                 self.assertIn("exists", self.err.getvalue())
                 self.assertEqual(self.source.read_bytes(), b"source")
@@ -461,7 +458,7 @@ class EncryptionTests(FileTests):
         for flag in ["-o", "-m"]:
             for name in [".", "..", "missing/"]:
                 with self.subTest(flag=flag, name=name):
-                    args = [flag, name, "--", str(self.source)]
+                    args = [flag, name, str(self.source)]
                     with self.assertRaises(SystemExit) as exit:
                         self.invoke(args)
                     self.assertEqual(exit.exception.code, 2)
@@ -476,12 +473,12 @@ class EncryptionTests(FileTests):
         data.mkdir()
         keys = Path("keys")
         keys.mkdir()
-        link = os.link
+        rename = os.rename
 
         def fail(temp: str, destination: Path) -> None:
             if destination == keys / "-metadata":
                 raise OSError(errno.ENOSPC, "full")
-            link(temp, destination)
+            rename(temp, destination)
 
         args = [
             "-o",
@@ -490,7 +487,7 @@ class EncryptionTests(FileTests):
             "--metadata",
             "keys/-metadata",
         ]
-        with patch("os.link", side_effect=fail):
+        with patch("os.rename", side_effect=fail):
             self.assertNotEqual(self.invoke(args), 0)
         self.assertIn("write", self.err.getvalue())
         self.assertEqual(list(data.iterdir()), [])
@@ -501,30 +498,46 @@ class EncryptionTests(FileTests):
         self.assertEqual((data / "archive").read_bytes(), b"ciphertext")
         self.assertEqual(
             json.loads((keys / "-metadata").read_bytes())["label"],
-            "Treage: -My архив.zip",
+            "Treage: backup.zip",
         )
 
     def test_rejects_aliased_destinations_before_generating_a_key(self) -> None:
         Path("data").mkdir()
         Path("alias").symlink_to("data", target_is_directory=True)
-        for metadata in ["data/result", "alias/result", "data/../data/result"]:
+        for metadata in [
+            "data/result",
+            "alias/result",
+            "data/../data/result",
+            "data/RESULT",
+        ]:
             with self.subTest(metadata=metadata):
-                args = ["-o", "data/result", "-m", metadata, "--", str(self.source)]
+                args = ["-o", "data/result", "-m", metadata, str(self.source)]
                 self.assertNotEqual(self.invoke(args), 0)
                 self.assertIn("different", self.err.getvalue())
                 self.assertFalse(Path("data/result").exists())
         self.subprocess_run.assert_not_called()
         self.assertEqual(self.source.read_bytes(), b"source")
 
+    def test_rejects_unicode_aliases_before_generating_a_key(self) -> None:
+        for first, second in [
+            ("café", "cafe\u0301"),
+            ("α\u0345\u0301", "α\u0301\u0345"),
+        ]:
+            with self.subTest(first=first, second=second):
+                args = ["-o", first, "-m", second, str(self.source)]
+                self.assertNotEqual(self.invoke(args), 0)
+                self.assertIn("different", self.err.getvalue())
+        self.subprocess_run.assert_not_called()
+
     def test_metadata_can_be_stored_separately(self) -> None:
         directory = Path("keys")
         directory.mkdir()
-        metadata = directory / "-новый файл"
+        metadata = directory / "new file"
         args = [str(self.source.absolute()), "-m", str(metadata)]
         self.assertEqual(self.invoke(args), 0)
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         self.assertEqual(
-            json.loads(metadata.read_bytes())["label"], "Treage: -My архив.zip"
+            json.loads(metadata.read_bytes())["label"], "Treage: backup.zip"
         )
         self.assertFalse(self.metadata.exists())
 
@@ -532,16 +545,16 @@ class EncryptionTests(FileTests):
         directory = Path("backup folder")
         directory.mkdir()
         for name, metadata_name in [
-            ("копия.age.age", "копия.age.treage"),
-            ("копия.bin", "копия.bin.treage"),
+            ("copy.age.age", "copy.age.treage"),
+            ("copy.bin", "copy.bin.treage"),
         ]:
             ciphertext = directory / name
             metadata = directory / metadata_name
-            args = ["--output", str(ciphertext), "--", str(self.source)]
+            args = ["--output", str(ciphertext), str(self.source)]
             self.assertEqual(self.invoke(args), 0)
             self.assertEqual(ciphertext.read_bytes(), b"ciphertext")
             document = json.loads(metadata.read_bytes())
-            self.assertEqual(document["label"], "Treage: -My архив.zip")
+            self.assertEqual(document["label"], "Treage: backup.zip")
         self.assertCountEqual(Path(".").iterdir(), [self.source, directory])
 
     def process(
@@ -562,11 +575,11 @@ class EncryptionTests(FileTests):
     def test_encrypts_for_a_hybrid_identity_and_records_the_recovery_parameters(
         self,
     ) -> None:
-        self.assertEqual(self.invoke(["--", str(self.source)]), 0)
+        self.assertEqual(self.invoke([str(self.source)]), 0)
         self.assertEqual(self.source.read_bytes(), b"source")
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         metadata = self.metadata.read_text(encoding="utf-8")
-        self.assertIn('\n  "label": "Treage: -My архив.zip"', metadata)
+        self.assertIn('\n  "label": "Treage: backup.zip"', metadata)
         document = json.loads(metadata)
         lines = document.pop("recovery")
         self.assertIsInstance(lines, list)
@@ -576,13 +589,12 @@ class EncryptionTests(FileTests):
         instructions = "\n".join(lines)
         for text in ("wallet", "passphrase", "backup.zip.age", "backup.zip.treage"):
             self.assertIn(text, instructions)
-        self.assertNotIn(self.source.name, instructions)
         self.assertEqual(
             document,
             {
                 "version": 1,
                 "derivationPath": "m/10011'/0'",
-                "label": "Treage: -My архив.zip",
+                "label": "Treage: backup.zip",
                 "encryptedPrivateKey": "ba" * 80,
                 "prompt": "decrypt",
             },
@@ -592,12 +604,20 @@ class EncryptionTests(FileTests):
         self.device.misc.encrypt_keyvalue.assert_called_once_with(
             session,
             self.device.tools.parse_path.return_value,
-            "Treage: -My архив.zip",
+            "Treage: backup.zip",
             IDENTITY + b"\x03\x03\x03",
             ask_on_encrypt=False,
             ask_on_decrypt=True,
         )
         session.close.assert_called_once_with()
+
+    def test_preserves_spaces_unicode_and_a_leading_hyphen(self) -> None:
+        self.source = self.source.rename("-My café.zip")
+        self.assertEqual(self.invoke(["--", self.source.name]), 0)
+        self.assertEqual(Path("-My café.zip.age").read_bytes(), b"ciphertext")
+        text = Path("-My café.zip.treage").read_text(encoding="utf-8")
+        self.assertIn('"label": "Treage: -My café.zip"', text)
+        self.assertNotIn(self.source.name, "\n".join(json.loads(text)["recovery"]))
 
     def test_requires_one_native_hybrid_identity(self) -> None:
         for key in [
@@ -638,7 +658,7 @@ class EncryptionTests(FileTests):
         self.assertEqual(self.subprocess_run.call_count, 4)
 
     def assert_failure(self, message: str) -> None:
-        self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
+        self.assertNotEqual(self.invoke([str(self.source)]), 0)
         self.assertIn(message, self.err.getvalue())
         self.assertNotIn(IDENTITY.decode(), self.err.getvalue() + self.out.getvalue())
         self.assertEqual(self.source.read_bytes(), b"source")
@@ -660,7 +680,7 @@ class EncryptionTests(FileTests):
                     path.symlink_to("missing")
                 else:
                     path.write_bytes(b"existing")
-                self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
+                self.assertNotEqual(self.invoke([str(self.source)]), 0)
                 self.assertIn(path.name, self.err.getvalue())
                 if link:
                     self.assertEqual(path.readlink(), Path("missing"))
@@ -669,6 +689,13 @@ class EncryptionTests(FileTests):
                 path.unlink()
         self.subprocess_run.assert_not_called()
         self.assertEqual(self.source.read_bytes(), b"source")
+
+    def test_unreadable_destination_status_prevents_encryption(self) -> None:
+        with patch.object(
+            Path, "lstat", side_effect=PermissionError(errno.EACCES, "denied")
+        ):
+            self.assert_failure("permissions")
+        self.subprocess_run.assert_not_called()
 
     def test_reports_missing_dependencies(self) -> None:
         def missing(
@@ -753,73 +780,64 @@ class EncryptionTests(FileTests):
         self.subprocess_run.side_effect = interrupted
         self.assert_failure("cancel")
 
-    def test_rollback_continues_after_one_unlink_fails(self) -> None:
-        lstat, unlink = Path.lstat, Path.unlink
-        fail_check = True
+    def test_rollback_failure_preserves_the_publication_error(self) -> None:
+        rename, unlink = os.rename, Path.unlink
 
-        def check(path: Path) -> os.stat_result:
-            nonlocal fail_check
-            if path == self.ciphertext and self.metadata.exists() and fail_check:
-                fail_check = False
+        def fail(temp: str, destination: Path) -> None:
+            if destination == self.metadata:
                 raise OSError(errno.EIO, IDENTITY.decode())
-            return lstat(path)
+            rename(temp, destination)
 
-        def remove(path: Path) -> None:
+        def remove(path: Path, *, missing_ok: bool = False) -> None:
             if path == self.ciphertext:
                 raise PermissionError(errno.EACCES, IDENTITY.decode())
-            unlink(path)
+            unlink(path, missing_ok=missing_ok)
 
-        with patch.object(Path, "lstat", check), patch.object(Path, "unlink", remove):
-            self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
+        with patch("os.rename", side_effect=fail), patch.object(Path, "unlink", remove):
+            self.assertNotEqual(self.invoke([str(self.source)]), 0)
         self.assertFalse(self.metadata.exists())
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         self.assertEqual(self.source.read_bytes(), b"source")
         self.assertIn(os.strerror(errno.EIO), self.err.getvalue())
-        self.assertIn("cleanup incomplete", self.err.getvalue())
+        self.assertIn("treage: Cleanup incomplete.", self.err.getvalue())
         self.assertNotIn(IDENTITY.decode(), self.err.getvalue())
 
-    def test_collision_during_publication_rolls_back_only_our_output(self) -> None:
-        link = os.link
+    def test_rollback_skips_destination_when_temporary_status_is_unknown(self) -> None:
+        lstat, unlink = Path.lstat, Path.unlink
+        attempted = []
 
-        def collide(temp: str, destination: Path) -> None:
-            if destination == self.metadata:
-                self.metadata.write_bytes(b"other")
-            link(temp, destination)
+        def check(path: Path) -> os.stat_result:
+            if path not in (self.ciphertext, self.metadata):
+                raise PermissionError(errno.EACCES, IDENTITY.decode())
+            return lstat(path)
 
-        with patch("os.link", side_effect=collide):
-            self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
-        self.assertFalse(self.ciphertext.exists())
-        self.assertEqual(self.source.read_bytes(), b"source")
-        self.assertEqual(self.metadata.read_bytes(), b"other")
-        self.assertIn("exists", self.err.getvalue())
+        def remove(path: Path, *, missing_ok: bool = False) -> None:
+            attempted.append(path)
+            unlink(path, missing_ok=missing_ok)
 
-    def test_replacement_by_someone_else_survives_a_failed_publication(self) -> None:
-        link = os.link
+        with (
+            patch("os.rename", side_effect=OSError(errno.EIO, "write failed")),
+            patch.object(Path, "lstat", check),
+            patch.object(Path, "unlink", remove),
+        ):
+            self.assert_failure("Cleanup incomplete")
+        self.assertNotIn(self.ciphertext, attempted)
+        self.assertNotIn(self.metadata, attempted)
 
-        def replace(temp: str, destination: Path) -> None:
-            if destination == self.metadata:
-                self.ciphertext.unlink()
-                self.ciphertext.write_bytes(b"replacement")
-                raise OSError("write failed")
-            link(temp, destination)
-
-        with patch("os.link", side_effect=replace):
-            self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
-        self.assertEqual(self.ciphertext.read_bytes(), b"replacement")
-        self.assertFalse(self.metadata.exists())
-        self.assertIn("write", self.err.getvalue())
-
-    def test_interrupt_during_publication_removes_links_even_if_the_call_never_returns(
-        self,
-    ) -> None:
-        link = os.link
+    def test_interrupt_after_either_rename_rolls_back_the_pair(self) -> None:
+        rename = os.rename
 
         def interrupt(temp: str, destination: Path) -> None:
-            link(temp, destination)
-            raise KeyboardInterrupt
+            rename(temp, destination)
+            if destination == interrupted:
+                raise KeyboardInterrupt
 
-        with patch("os.link", side_effect=interrupt):
-            self.assert_failure("cancel")
+        for interrupted in (self.ciphertext, self.metadata):
+            with (
+                self.subTest(path=interrupted),
+                patch("os.rename", side_effect=interrupt),
+            ):
+                self.assert_failure("cancel")
 
     def test_device_debug_logging_cannot_dump_private_keys(self) -> None:
         def log_message(*args: Any, **kwargs: Any) -> bytes:
@@ -831,7 +849,7 @@ class EncryptionTests(FileTests):
         self.device.misc.encrypt_keyvalue.side_effect = log_message
         level = logging.root.manager.disable
         with self.assertNoLogs("trezorlib", level=5):
-            self.assertEqual(self.invoke(["--", str(self.source)]), 0)
+            self.assertEqual(self.invoke([str(self.source)]), 0)
         self.assertEqual(logging.root.manager.disable, level)
 
     def test_old_trezorlib_needs_an_upgrade(self) -> None:
@@ -848,34 +866,3 @@ class EncryptionTests(FileTests):
             self.assert_failure("write")
         self.assertIn(os.strerror(errno.ENOSPC), self.err.getvalue())
         self.assertNotIn("hidden.filename", self.err.getvalue())
-
-    def test_replaced_temporary_file_is_neither_published_nor_deleted(self) -> None:
-        def replace_during_device_request(*args: Any, **kwargs: Any) -> bytes:
-            temporary = Path(self.subprocess_run.call_args.kwargs["stdout"].name)
-            temporary.unlink()
-            temporary.write_bytes(b"replacement")
-            return b"X" * 80
-
-        self.device.misc.encrypt_keyvalue.side_effect = replace_during_device_request
-        self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
-        self.assertFalse(self.ciphertext.exists())
-        self.assertFalse(self.metadata.exists())
-        self.assertEqual(self.source.read_bytes(), b"source")
-        self.assertEqual(
-            [p.read_bytes() for p in Path(".").iterdir() if p != self.source],
-            [b"replacement"],
-        )
-
-    def test_detects_a_changed_destination_before_reporting_success(self) -> None:
-        link = os.link
-
-        def replace(temp: str, destination: Path) -> None:
-            link(temp, destination)
-            if destination == self.metadata:
-                self.ciphertext.unlink()
-                self.ciphertext.write_bytes(b"replacement")
-
-        with patch("os.link", side_effect=replace):
-            self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
-        self.assertEqual(self.ciphertext.read_bytes(), b"replacement")
-        self.assertFalse(self.metadata.exists())

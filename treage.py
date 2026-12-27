@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import IO
+from unicodedata import normalize
 
 DERIVATION_PATH = "m/10011'/0'"
 MAX_METADATA_BYTES = 64 * 1024
@@ -27,7 +28,8 @@ Use the same passphrase if enabled. Verify the original label before approval.
 By default, pair and unlock first and enter the passphrase on the device.
 For hidden host prompts, activate a Python venv with trezor 0.20.2 installed.
 In a secure terminal, insert --host-input before the final three paths.
-Use a trusted POSIX shell and a private directory supporting hard links.
+Use a trusted POSIX shell and a private directory.
+Leave the files and output path unchanged until recovery finishes.
 Put Python 3.11+, trezorctl 0.20.2, age and age-keygen 1.3.0+ on PATH.
 The command reads the recorded SLIP-0011 settings and encrypted private key.
 It checks the padding and pipes one hybrid identity to age-keygen and age.
@@ -41,14 +43,20 @@ from pathlib import Path
 from re import fullmatch
 from subprocess import run, PIPE, DEVNULL, CalledProcessError
 
-stage = "Reading metadata"
+stage = "Checking input files"
 try:
     host = len(sys.argv) == 5 and sys.argv[1] == "--host-input"
     meta, data, target = map(Path, sys.argv[2:] if host else sys.argv[1:])
     if not meta.is_file() or not data.is_file() or meta.samefile(data):
         sys.exit("Select two different regular input files.")
-    if os.path.lexists(target):
+    stage = "Checking output path"
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        pass
+    else:
         sys.exit("Choose an unused output path.")
+    stage = "Reading metadata"
     with meta.open("rb") as f:
         metadata = f.read(65537)
     if len(metadata) > 65536:
@@ -126,30 +134,24 @@ try:
     run(["age-keygen", "-y"], input=key, stdout=DEVNULL, stderr=DEVNULL, check=True)
     stage = "Creating temporary file"
     directory = target.parent.resolve(strict=True)
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
-        published = False
-        try:
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
+            pending = Path(out.name)
             stage = "age"
             run(["age", "-d", "-i", "-", str(data.absolute())],
                 input=key, stdout=out, stderr=DEVNULL, check=True)
             stage = "Publishing output"
             out.flush()
             os.fsync(out.fileno())
-            if not os.path.samestat(os.lstat(out.name), os.fstat(out.fileno())):
-                sys.exit("Temporary file changed. Use a trusted directory.")
-            os.link(out.name, target)
-            if not os.path.samestat(target.lstat(), os.fstat(out.fileno())):
-                sys.exit("Output changed. Use a trusted directory.")
-            published = True
-        finally:
+        os.rename(pending, target)
+        pending = None
+    finally:
+        if pending is not None:
             try:
-                if os.path.samestat(os.lstat(out.name), os.fstat(out.fileno())):
-                    os.unlink(out.name)
+                pending.unlink(missing_ok=True)
             except OSError:
-                warning = "Cleanup failed. Temporary plaintext may remain."
-                print(warning, file=sys.stderr)
-                if published:
-                    sys.exit("Output created. Check the private directory.")
+                print("Check for leftover plaintext.", file=sys.stderr)
 except ImportError:
     sys.exit("Activate a virtual environment with trezor 0.20.2 installed.")
 except CalledProcessError as exc:
@@ -181,7 +183,11 @@ def _io_reason(exc: OSError) -> str:
 
 
 def _run_age(
-    command: list[str], *, stdout: IO[bytes] | int, identity: bytes | None = None
+    command: list[str],
+    *,
+    stdout: IO[bytes] | int,
+    identity: bytes | None = None,
+    advice: str = "Check age 1.3.0+ and file permissions.",
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
@@ -191,6 +197,10 @@ def _run_age(
             stderr=subprocess.DEVNULL,
             check=True,
         )
+    except subprocess.CalledProcessError as exc:
+        raise TreageError(
+            f"{command[0]} failed with status {exc.returncode}. {advice}"
+        ) from exc
     except OSError as exc:
         raise TreageError(
             f"{_io_reason(exc)}. Check {command[0]} on PATH. Install age 1.3.0 or later."
@@ -280,13 +290,6 @@ def _slip11(
         logging.disable(previous_level)
 
 
-def _matches(path: Path, opened: IO[bytes]) -> bool:
-    try:
-        return os.path.samestat(path.lstat(), os.fstat(opened.fileno()))
-    except FileNotFoundError:
-        return False
-
-
 @contextmanager
 def _temporary_output(directory: Path) -> Generator[IO[bytes], None, None]:
     # tempfile normalizes ".." before following symlinks.
@@ -296,50 +299,51 @@ def _temporary_output(directory: Path) -> Generator[IO[bytes], None, None]:
         raise TreageError(
             "Check the destination directory for a symlink loop."
         ) from exc
-    with NamedTemporaryFile(dir=directory, delete=False) as output:
-        completed = False
-        try:
+    pending = None
+    try:
+        with NamedTemporaryFile(dir=directory, delete=False) as output:
+            pending = Path(output.name)
             yield output.file
-            completed = True
-        finally:
+        pending = None
+    finally:
+        if pending is not None:
             try:
-                path = Path(output.name)
-                if _matches(path, output.file):
-                    path.unlink()
+                pending.unlink(missing_ok=True)
             except OSError as exc:
-                warning = (
-                    f"temporary file cleanup failed ({_io_reason(exc)}). "
-                    "Check the output directory for leftover plaintext after decryption."
+                print(
+                    f"treage: Temporary file cleanup failed ({_io_reason(exc)}). "
+                    "Check the output directory for leftover plaintext after decryption.",
+                    file=sys.stderr,
                 )
-                if completed:
-                    raise TreageError(warning) from exc
-                print(f"treage: {warning}", file=sys.stderr)
+
+
+def _is_occupied(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _publish(*outputs: tuple[IO[bytes], Path]) -> None:
     for temporary, _ in outputs:
         temporary.flush()
         os.fsync(temporary.fileno())
-        if not _matches(Path(temporary.name), temporary):
-            raise TreageError("Temporary file changed. Retry in a trusted directory.")
+        temporary.close()
     try:
         for temporary, destination in outputs:
-            os.link(temporary.name, destination)
-        if not all(_matches(path, file) for file, path in outputs):
-            raise TreageError("Destination changed. Retry in a trusted directory.")
-    except (OSError, KeyboardInterrupt, TreageError):
-        # An interrupt can occur just after link succeeds. Check ownership by inode.
-        cleanup_incomplete = False
+            os.rename(temporary.name, destination)
+    except (OSError, KeyboardInterrupt):
+        # An interrupt can arrive just after rename moves the file.
         for temporary, destination in outputs:
             try:
-                if _matches(destination, temporary):
-                    destination.unlink()
+                if not _is_occupied(Path(temporary.name)):
+                    destination.unlink(missing_ok=True)
             except OSError:
-                cleanup_incomplete = True
-        if cleanup_incomplete:
-            print(
-                "treage: cleanup incomplete. Check the output paths.", file=sys.stderr
-            )
+                print(
+                    "treage: Cleanup incomplete. Check the output paths.",
+                    file=sys.stderr,
+                )
         raise
 
 
@@ -359,7 +363,7 @@ def _valid_derivation_path(path: str) -> bool:
 
 def _check_destinations(*paths: Path) -> None:
     for path in paths:
-        if os.path.lexists(path):
+        if _is_occupied(path):
             raise TreageError(
                 f"Destination {str(path)!r} already exists. Move it first."
             )
@@ -417,26 +421,34 @@ def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> Non
         or not HYBRID_IDENTITY.fullmatch(identity := padded.removesuffix(PADDING))
     ):
         raise TreageError("Invalid recovered identity. Check the wallet and metadata.")
-    try:
-        _run_age(["age-keygen", "-y"], identity=identity, stdout=subprocess.DEVNULL)
-    except subprocess.CalledProcessError as exc:
-        raise TreageError(
-            "age-keygen rejected the identity. Check the wallet, metadata and age version."
-        ) from exc
+    _run_age(
+        ["age-keygen", "-y"],
+        identity=identity,
+        stdout=subprocess.DEVNULL,
+        advice="Check the wallet, metadata and age version.",
+    )
     with _temporary_output(plaintext.parent) as data:
         _run_age(
             ["age", "-d", "-i", "-", str(source.absolute())],
             identity=identity,
             stdout=data,
+            advice="Check the wallet and file pair. The data may be damaged.",
         )
         _publish((data, plaintext))
+
+
+def _filename_key(path: Path) -> str:
+    # Case folding can change combining marks, so normalize before and after.
+    return normalize("NFD", normalize("NFD", path.name).casefold())
 
 
 def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> None:
     ciphertext = ciphertext or source.with_name(source.name + ".age")
     metadata = metadata or _metadata_path(ciphertext)
     _check_destinations(ciphertext, metadata)
-    if ciphertext.name == metadata.name and ciphertext.parent.samefile(metadata.parent):
+    # Some filesystems treat names with different case or Unicode forms as identical.
+    same_name = _filename_key(ciphertext) == _filename_key(metadata)
+    if same_name and ciphertext.parent.samefile(metadata.parent):
         raise TreageError("Choose different paths for ciphertext and metadata.")
     label = f"Treage: {source.name}"
     identity = _generate_identity()
@@ -505,23 +517,12 @@ def main(argv: list[str] | None = None) -> int:
             _decrypt(args.file, args.output, args.metadata)
         else:
             _encrypt(args.file, args.output, args.metadata)
-    except subprocess.CalledProcessError as exc:
-        advice = (
-            "Check the wallet and file pair. The data may be damaged."
-            if args.decrypt
-            else "Check age 1.3.0+ and file permissions."
-        )
+    except OSError as exc:
         print(
-            f"treage: {exc.cmd[0]} failed with status {exc.returncode}. {advice}",
+            f"treage: {_io_reason(exc)}. Cannot read or write files. "
+            "Check permissions and disk space.",
             file=sys.stderr,
         )
-        return 1
-    except OSError as exc:
-        if isinstance(exc, FileExistsError):
-            advice = "Destination already exists. Move it first."
-        else:
-            advice = "Cannot read or write files. Check permissions, space and hard link support."
-        print(f"treage: {_io_reason(exc)}. {advice}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("treage: Operation cancelled.", file=sys.stderr)
