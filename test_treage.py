@@ -34,6 +34,17 @@ class CommandTests(unittest.TestCase):
 
 
 IDENTITY = b"AGE-SECRET-KEY-PQ-1" + b"Q" * 58
+INVALID_IDENTITY = (
+    "Invalid recovered identity. Check that the Trezor wallet and metadata match."
+)
+VERIFICATION_FAILED = (
+    "Could not verify the recovered identity. "
+    "Check that the Trezor wallet and metadata match."
+)
+DECRYPTION_FAILED = (
+    "Check that the encrypted file and metadata match. "
+    "The encrypted file may be damaged."
+)
 
 
 class DeviceError(Exception):
@@ -292,7 +303,7 @@ class DecryptionTests(FileTests):
         ]:
             with self.subTest(padded=padded):
                 self.device.misc.decrypt_keyvalue.return_value = padded
-                self.assert_failure("wallet")
+                self.assert_failure(INVALID_IDENTITY)
                 self.subprocess_run.assert_not_called()
 
     def test_bad_checksum_never_reaches_age(self) -> None:
@@ -302,8 +313,7 @@ class DecryptionTests(FileTests):
             raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
 
         self.subprocess_run.side_effect = reject
-        self.assert_failure("recovered identity")
-        self.assertIn("wallet", self.err.getvalue())
+        self.assert_failure(VERIFICATION_FAILED)
 
     def test_failed_age_discards_partial_plaintext_and_reports_possible_damage(
         self,
@@ -315,8 +325,7 @@ class DecryptionTests(FileTests):
             return result
 
         self.subprocess_run.side_effect = fail
-        self.assert_failure("encrypted file may be damaged")
-        self.assertIn("encrypted file and metadata match", self.err.getvalue())
+        self.assert_failure(DECRYPTION_FAILED)
         self.assertNotIn("wallet", self.err.getvalue())
         self.assertNotIn("passphrase", self.err.getvalue())
 

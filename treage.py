@@ -138,7 +138,10 @@ try:
         raw = raw[:80]
     match = fullmatch(rb"(AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58})\x03{3}", raw)
     if not match:
-        sys.exit("Invalid identity or padding. Check wallet and metadata.")
+        sys.exit(
+            "Invalid recovered identity. "
+            "Check that the Trezor wallet and metadata match."
+        )
     key = match[1] + b"\n"
     stage = "age-keygen"
     run(["age-keygen", "-y"], input=key, stdout=DEVNULL, stderr=DEVNULL, check=True)
@@ -166,9 +169,17 @@ except ImportError:
     sys.exit("Activate a virtual environment with trezor 0.20.2 installed.")
 except CalledProcessError as exc:
     tool = exc.cmd[0]
-    hint = {"trezorctl": "Check the connection, pairing and device approval.",
-            "age-keygen": "Check the wallet, metadata and age version.",
-            "age": "Check the file pair and output space."}
+    hint = {
+        "trezorctl": "Check the connection, pairing and device approval.",
+        "age-keygen": (
+            "Could not verify the recovered identity. "
+            "Check that the Trezor wallet and metadata match."
+        ),
+        "age": (
+            "Check that the encrypted file and metadata match. "
+            "The encrypted file may be damaged. Check available disk space."
+        ),
+    }
     sys.exit(f"{tool} failed with status {exc.returncode}. {hint[tool]}")
 except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
     sys.exit("Check the v1 metadata file and the three paths.")
@@ -450,12 +461,18 @@ def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> Non
         or not padded.endswith(PADDING)
         or not HYBRID_IDENTITY.fullmatch(identity := padded.removesuffix(PADDING))
     ):
-        raise TreageError("Invalid recovered identity. Check the wallet and metadata.")
+        raise TreageError(
+            "Invalid recovered identity. "
+            "Check that the Trezor wallet and metadata match."
+        )
     _run_age(
         ["age-keygen", "-y"],
         identity=identity,
         stdout=subprocess.DEVNULL,
-        advice="Could not verify the recovered identity. Check wallet and metadata.",
+        advice=(
+            "Could not verify the recovered identity. "
+            "Check that the Trezor wallet and metadata match."
+        ),
     )
     with _temporary_output(plaintext.parent) as data:
         _run_age(

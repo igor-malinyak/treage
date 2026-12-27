@@ -10,7 +10,13 @@ from typing import Any
 from unittest.mock import patch
 
 import treage
-from test_treage import IDENTITY, FileTests
+from test_treage import (
+    DECRYPTION_FAILED,
+    IDENTITY,
+    INVALID_IDENTITY,
+    VERIFICATION_FAILED,
+    FileTests,
+)
 
 
 class RecoveryTests(FileTests):
@@ -140,7 +146,7 @@ class RecoveryTests(FileTests):
 
     def test_raw_device_output_cannot_include_a_carriage_return(self) -> None:
         self.device.misc.decrypt_keyvalue.return_value = IDENTITY + b"\x03\x03\x03\r"
-        self.assertIn("padding", self.assert_failure("--host-input"))
+        self.assertIn(INVALID_IDENTITY, self.assert_failure("--host-input"))
         self.subprocess_run.assert_not_called()
 
     def test_unavailable_hidden_input_stops_before_echo_or_empty_fallback(self) -> None:
@@ -238,11 +244,14 @@ class RecoveryTests(FileTests):
             return result
 
         self.subprocess_run.side_effect = fail
-        for tool in ("trezorctl", "age-keygen", "age"):
+        for tool, advice in [
+            ("trezorctl", "Check the connection, pairing and device approval."),
+            ("age-keygen", VERIFICATION_FAILED),
+            ("age", DECRYPTION_FAILED + " Check available disk space."),
+        ]:
             with self.subTest(tool=tool):
                 diagnostic = self.assert_failure()
-                self.assertIn(tool, diagnostic)
-                self.assertIn("17", diagnostic)
+                self.assertIn(f"{tool} failed with status 17. {advice}", diagnostic)
                 self.assertNotIn(self.document["encryptedPrivateKey"], diagnostic)
                 self.assertEqual(self.subprocess_run.call_args.args[0][0], tool)
 
