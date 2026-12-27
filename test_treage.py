@@ -27,6 +27,9 @@ class CommandTests(unittest.TestCase):
                     treage.main([flag])
                 self.assertEqual(exit.exception.code, 0)
                 self.assertIn(text, out.getvalue())
+                if flag == "--help":
+                    self.assertIn("--output", out.getvalue())
+                    self.assertIn("--metadata", out.getvalue())
             run.assert_not_called()
 
 
@@ -76,6 +79,62 @@ class FileTests(unittest.TestCase):
 
 
 class DecryptionTests(FileTests):
+    def test_age_writes_plaintext_in_the_physical_destination_directory(self) -> None:
+        safe = Path("safe")
+        (safe / "child").mkdir(parents=True)
+        other = Path("other")
+        other.mkdir()
+        (other / "link").symlink_to("../safe/child", target_is_directory=True)
+        args = ["-d", "-o", "other/link/../restored", "--", str(self.ciphertext)]
+        self.assertEqual(self.invoke(args), 0)
+        self.assertEqual((safe / "restored").read_bytes(), b"plaintext")
+        stdout = self.subprocess_run.call_args.kwargs["stdout"]
+        self.assertTrue(Path(stdout.name).parent.samefile(safe))
+        self.assertCountEqual(other.iterdir(), [other / "link"])
+
+    def test_metadata_override_keeps_all_but_the_last_age_suffix(self) -> None:
+        self.ciphertext = self.ciphertext.rename("archive.age.age")
+        metadata = self.metadata.rename("-renamed")
+        args = ["-d", str(self.ciphertext), "-m", "./-renamed"]
+        self.assertEqual(self.invoke(args), 0)
+        self.assertEqual(Path("archive.age").read_bytes(), b"plaintext")
+        self.assertEqual(json.loads(metadata.read_bytes()), self.document)
+
+    def test_rejects_metadata_pointing_to_the_ciphertext(self) -> None:
+        self.ciphertext.write_bytes(self.metadata.read_bytes())
+        self.metadata.unlink()
+        self.metadata.hardlink_to(self.ciphertext)
+        self.assertNotEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.assertIn("different", self.err.getvalue())
+        self.device.client.get_default_client.assert_not_called()
+        self.assertFalse(self.source.exists())
+
+    def test_output_override_keeps_metadata_beside_the_ciphertext(self) -> None:
+        self.ciphertext = self.ciphertext.rename("archive.dat")
+        self.metadata.rename("archive.dat.treage")
+        args = ["--output=-new", "archive.dat", "--decrypt"]
+        self.assertEqual(self.invoke(args), 0)
+        self.assertEqual(Path("-new").read_bytes(), b"plaintext")
+
+    def test_restore_renamed_pair_from_separate_directories(self) -> None:
+        Path("data").mkdir()
+        Path("keys").mkdir()
+        self.ciphertext = self.ciphertext.rename("data/копия.bin")
+        metadata = self.metadata.rename("keys/ключи")
+        args = [
+            "-d",
+            "--metadata",
+            str(metadata),
+            str(self.ciphertext),
+            "-o",
+            "./-restored.txt",
+        ]
+        self.assertEqual(self.invoke(args), 0)
+        self.assertEqual(Path("-restored.txt").read_bytes(), b"plaintext")
+        self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
+        self.assertEqual(json.loads(metadata.read_bytes()), self.document)
+        self.assertFalse(Path("original.zip").exists())
+
     def setUp(self) -> None:
         super().setUp()
         self.source.unlink()
@@ -317,6 +376,129 @@ class DecryptionTests(FileTests):
 
 
 class EncryptionTests(FileTests):
+    def test_missing_destination_directory_named_like_a_tool(self) -> None:
+        for tool, name in [("age", "x"), ("age-keygen", "y")]:
+            args = ["-o", f"{tool}/x", "-m", name, "--", str(self.source)]
+            self.assertNotEqual(self.invoke(args), 0)
+            self.assertIn("write", self.err.getvalue())
+            self.assertNotIn("PATH", self.err.getvalue())
+            self.assertEqual(list(Path(".").iterdir()), [self.source])
+
+    def test_symlink_loop_in_destination_leaves_no_files(self) -> None:
+        loop = Path("loop")
+        loop.symlink_to(loop, target_is_directory=True)
+        args = ["-m", "loop/metadata", "--", str(self.source)]
+        self.assertNotEqual(self.invoke(args), 0)
+        self.assertCountEqual(Path(".").iterdir(), [self.source, loop])
+        self.assertEqual(self.source.read_bytes(), b"source")
+
+    def test_rejects_directory_syntax_for_inputs(self) -> None:
+        for name in [".", f"{self.source}/"]:
+            with self.assertRaises(SystemExit) as exit:
+                self.invoke(["--", name])
+            self.assertEqual(exit.exception.code, 2)
+            self.assertIn("file", self.err.getvalue())
+        self.subprocess_run.assert_not_called()
+
+    def test_custom_destinations_cannot_replace_the_source_or_a_link(self) -> None:
+        link = Path("occupied")
+        link.symlink_to("missing")
+        for path in (self.source, link):
+            for flag in ("--output", "--metadata"):
+                args = [flag, str(path.absolute()), "--", str(self.source)]
+                self.assertNotEqual(self.invoke(args), 0)
+                self.assertIn("exists", self.err.getvalue())
+                self.assertEqual(self.source.read_bytes(), b"source")
+                self.assertEqual(link.readlink(), Path("missing"))
+        self.subprocess_run.assert_not_called()
+
+    def test_rejects_directory_syntax_for_new_files(self) -> None:
+        for flag in ["-o", "-m"]:
+            for name in [".", "..", "missing/"]:
+                with self.subTest(flag=flag, name=name):
+                    args = [flag, name, "--", str(self.source)]
+                    with self.assertRaises(SystemExit) as exit:
+                        self.invoke(args)
+                    self.assertEqual(exit.exception.code, 2)
+                    self.assertIn("file", self.err.getvalue())
+                    self.assertFalse(Path("missing").exists())
+        self.subprocess_run.assert_not_called()
+
+    def test_rolls_back_across_directories_when_metadata_publication_fails(
+        self,
+    ) -> None:
+        data = Path("data")
+        data.mkdir()
+        keys = Path("keys")
+        keys.mkdir()
+        link = os.link
+
+        def fail(temp: str, destination: Path) -> None:
+            if destination == keys / "-metadata":
+                raise OSError(errno.ENOSPC, "full")
+            link(temp, destination)
+
+        args = [
+            "-o",
+            "data/archive",
+            str(self.source.absolute()),
+            "--metadata",
+            "keys/-metadata",
+        ]
+        with patch("os.link", side_effect=fail):
+            self.assertNotEqual(self.invoke(args), 0)
+        self.assertIn("write", self.err.getvalue())
+        self.assertEqual(list(data.iterdir()), [])
+        self.assertEqual(list(keys.iterdir()), [])
+        self.assertEqual(self.source.read_bytes(), b"source")
+
+        self.assertEqual(self.invoke(args), 0)
+        self.assertEqual((data / "archive").read_bytes(), b"ciphertext")
+        self.assertEqual(
+            json.loads((keys / "-metadata").read_bytes())["label"],
+            "Treage: -My архив.zip",
+        )
+
+    def test_rejects_aliased_destinations_before_generating_a_key(self) -> None:
+        Path("data").mkdir()
+        Path("alias").symlink_to("data", target_is_directory=True)
+        for metadata in ["data/result", "alias/result", "data/../data/result"]:
+            with self.subTest(metadata=metadata):
+                args = ["-o", "data/result", "-m", metadata, "--", str(self.source)]
+                self.assertNotEqual(self.invoke(args), 0)
+                self.assertIn("different", self.err.getvalue())
+                self.assertFalse(Path("data/result").exists())
+        self.subprocess_run.assert_not_called()
+        self.assertEqual(self.source.read_bytes(), b"source")
+
+    def test_metadata_can_be_stored_separately(self) -> None:
+        directory = Path("keys")
+        directory.mkdir()
+        metadata = directory / "-новый файл"
+        args = [str(self.source.absolute()), "-m", str(metadata)]
+        self.assertEqual(self.invoke(args), 0)
+        self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
+        self.assertEqual(
+            json.loads(metadata.read_bytes())["label"], "Treage: -My архив.zip"
+        )
+        self.assertFalse(self.metadata.exists())
+
+    def test_custom_ciphertext_sets_the_default_metadata_path(self) -> None:
+        directory = Path("backup folder")
+        directory.mkdir()
+        for name, metadata_name in [
+            ("копия.age.age", "копия.age.treage"),
+            ("копия.bin", "копия.bin.treage"),
+        ]:
+            ciphertext = directory / name
+            metadata = directory / metadata_name
+            args = ["--output", str(ciphertext), "--", str(self.source)]
+            self.assertEqual(self.invoke(args), 0)
+            self.assertEqual(ciphertext.read_bytes(), b"ciphertext")
+            document = json.loads(metadata.read_bytes())
+            self.assertEqual(document["label"], "Treage: -My архив.zip")
+        self.assertCountEqual(Path(".").iterdir(), [self.source, directory])
+
     def process(
         self, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
@@ -410,7 +592,8 @@ class EncryptionTests(FileTests):
     def test_missing_and_non_regular_inputs_are_rejected_before_encryption(
         self,
     ) -> None:
-        for name in ["missing", "."]:
+        Path("directory").mkdir()
+        for name in ["missing", "directory"]:
             self.assertNotEqual(self.invoke([name]), 0)
             self.assertIn("regular file", self.err.getvalue())
         self.subprocess_run.assert_not_called()

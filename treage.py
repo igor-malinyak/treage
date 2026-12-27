@@ -32,13 +32,25 @@ def _io_reason(exc: OSError) -> str:
     return f"[Errno {exc.errno}] {os.strerror(exc.errno)}"
 
 
+def _run_age(
+    command: list[str], *, stdout: IO[bytes] | int, identity: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            command,
+            input=identity + b"\n" if identity is not None else None,
+            stdout=stdout,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+    except OSError as exc:
+        raise TreageError(
+            f"{_io_reason(exc)}. Check {command[0]} on PATH. Install age 1.3.0 or later."
+        ) from exc
+
+
 def _generate_identity() -> bytes:
-    result = subprocess.run(
-        ["age-keygen", "-pq"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    result = _run_age(["age-keygen", "-pq"], stdout=subprocess.PIPE)
     keys = [
         line
         for line in result.stdout.splitlines()
@@ -129,6 +141,13 @@ def _matches(path: Path, opened: IO[bytes]) -> bool:
 
 @contextmanager
 def _temporary_output(directory: Path) -> Generator[IO[bytes], None, None]:
+    # tempfile normalizes ".." before following symlinks.
+    try:
+        directory = directory.resolve(strict=True)
+    except RuntimeError as exc:
+        raise TreageError(
+            "Check the destination directory for a symlink loop."
+        ) from exc
     with NamedTemporaryFile(dir=directory, delete=False) as output:
         try:
             yield output.file
@@ -171,18 +190,6 @@ def _valid_derivation_path(path: str) -> bool:
     return True
 
 
-def _run_with_identity(
-    command: list[str], identity: bytes, output: IO[bytes] | int
-) -> None:
-    subprocess.run(
-        command,
-        input=identity + b"\n",
-        stdout=output,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
-
-
 def _check_destinations(*paths: Path) -> None:
     for path in paths:
         if os.path.lexists(path):
@@ -191,15 +198,22 @@ def _check_destinations(*paths: Path) -> None:
             )
 
 
-def _decrypt(source: Path) -> None:
-    name = source.name.removesuffix(".age")
-    if name == source.name or name in ("", ".", ".."):
-        raise TreageError("Select a file named <name>.age for decryption.")
-    plaintext = source.with_name(name)
-    metadata = source.with_name(name + ".treage")
+def _metadata_path(ciphertext: Path) -> Path:
+    return ciphertext.with_name(ciphertext.name.removesuffix(".age") + ".treage")
+
+
+def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> None:
+    if plaintext is None:
+        name = source.name.removesuffix(".age")
+        if name == source.name or name in ("", ".", ".."):
+            raise TreageError("Use --output when the input has no usable <name>.age.")
+        plaintext = source.with_name(name)
+    metadata = metadata or _metadata_path(source)
     _check_destinations(plaintext)
     if not metadata.is_file():
         raise TreageError(f"Select a regular metadata file at {str(metadata)!r}.")
+    if source.samefile(metadata):
+        raise TreageError("Choose different paths for ciphertext and metadata.")
     with metadata.open("rb") as stream:
         raw = stream.read(MAX_METADATA_BYTES + 1)
     if len(raw) > MAX_METADATA_BYTES:
@@ -237,30 +251,36 @@ def _decrypt(source: Path) -> None:
     ):
         raise TreageError("Invalid recovered identity. Check the wallet and metadata.")
     try:
-        _run_with_identity(["age-keygen", "-y"], identity, subprocess.DEVNULL)
+        _run_age(["age-keygen", "-y"], identity=identity, stdout=subprocess.DEVNULL)
     except subprocess.CalledProcessError as exc:
         raise TreageError(
             "age-keygen rejected the identity. Check the wallet, metadata and age version."
         ) from exc
     with _temporary_output(plaintext.parent) as data:
-        _run_with_identity(
-            ["age", "-d", "-i", "-", str(source.absolute())], identity, data
+        _run_age(
+            ["age", "-d", "-i", "-", str(source.absolute())],
+            identity=identity,
+            stdout=data,
         )
         _publish((data, plaintext))
 
 
-def _encrypt(source: Path) -> None:
-    ciphertext = source.with_name(source.name + ".age")
-    metadata = source.with_name(source.name + ".treage")
+def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> None:
+    ciphertext = ciphertext or source.with_name(source.name + ".age")
+    metadata = metadata or _metadata_path(ciphertext)
     _check_destinations(ciphertext, metadata)
+    if ciphertext.name == metadata.name and ciphertext.parent.samefile(metadata.parent):
+        raise TreageError("Choose different paths for ciphertext and metadata.")
     label = f"Treage: {source.name}"
     identity = _generate_identity()
     with (
         _temporary_output(ciphertext.parent) as data,
         _temporary_output(metadata.parent) as info,
     ):
-        _run_with_identity(
-            ["age", "-e", "-i", "-", str(source.absolute())], identity, data
+        _run_age(
+            ["age", "-e", "-i", "-", str(source.absolute())],
+            identity=identity,
+            stdout=data,
         )
         encrypted = _slip11(identity + PADDING, DERIVATION_PATH, label, decrypt=False)
         if len(encrypted) != 80 or identity in encrypted:
@@ -282,6 +302,12 @@ def _encrypt(source: Path) -> None:
         _publish((data, ciphertext), (info, metadata))
 
 
+def _file_path(value: str) -> Path:
+    if os.path.basename(value) in ("", ".", "..") or "\x00" in value:
+        raise argparse.ArgumentTypeError("Provide a file path.")
+    return Path(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return its exit status. argparse exits for help and usage."""
     parser = argparse.ArgumentParser(
@@ -293,15 +319,24 @@ def main(argv: list[str] | None = None) -> int:
         "-e", "--encrypt", action="store_true", help="encrypt (default)"
     )
     operation.add_argument("-d", "--decrypt", action="store_true", help="decrypt")
-    parser.add_argument("file", type=Path)
+    parser.add_argument(
+        "-o", "--output", type=_file_path, help="ciphertext or plaintext destination"
+    )
+    parser.add_argument(
+        "-m",
+        "--metadata",
+        type=_file_path,
+        help="metadata file to write on encryption or read on decryption",
+    )
+    parser.add_argument("file", type=_file_path)
     args = parser.parse_args(argv)
     try:
         if not args.file.is_file():
             raise TreageError("Select an existing regular file.")
         if args.decrypt:
-            _decrypt(args.file)
+            _decrypt(args.file, args.output, args.metadata)
         else:
-            _encrypt(args.file)
+            _encrypt(args.file, args.output, args.metadata)
     except subprocess.CalledProcessError as exc:
         advice = (
             "Check the wallet and file pair. The data may be damaged."
@@ -314,9 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
     except OSError as exc:
-        if exc.filename in ("age-keygen", "age"):
-            advice = f"Check {exc.filename} on PATH. Install age 1.3.0 or later."
-        elif isinstance(exc, FileExistsError):
+        if isinstance(exc, FileExistsError):
             advice = "Destination already exists. Move it first."
         else:
             advice = "Cannot read or write files. Check permissions, space and hard link support."
