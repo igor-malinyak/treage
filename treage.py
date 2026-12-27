@@ -115,7 +115,7 @@ class TreageError(Exception):
 
 
 def _io_reason(exc: OSError) -> str:
-    if exc.errno is None:
+    if not isinstance(exc.errno, int):
         return "I/O error"
     return f"[Errno {exc.errno}] {os.strerror(exc.errno)}"
 
@@ -237,12 +237,23 @@ def _temporary_output(directory: Path) -> Generator[IO[bytes], None, None]:
             "Check the destination directory for a symlink loop."
         ) from exc
     with NamedTemporaryFile(dir=directory, delete=False) as output:
+        completed = False
         try:
             yield output.file
+            completed = True
         finally:
-            path = Path(output.name)
-            if _matches(path, output.file):
-                path.unlink()
+            try:
+                path = Path(output.name)
+                if _matches(path, output.file):
+                    path.unlink()
+            except OSError as exc:
+                warning = (
+                    f"temporary file cleanup failed ({_io_reason(exc)}). "
+                    "Check the output directory for leftover plaintext after decryption."
+                )
+                if completed:
+                    raise TreageError(warning) from exc
+                print(f"treage: {warning}", file=sys.stderr)
 
 
 def _publish(*outputs: tuple[IO[bytes], Path]) -> None:
@@ -258,9 +269,17 @@ def _publish(*outputs: tuple[IO[bytes], Path]) -> None:
             raise TreageError("Destination changed. Retry in a trusted directory.")
     except (OSError, KeyboardInterrupt, TreageError):
         # An interrupt can occur just after link succeeds. Check ownership by inode.
+        cleanup_incomplete = False
         for temporary, destination in outputs:
-            if _matches(destination, temporary):
-                destination.unlink()
+            try:
+                if _matches(destination, temporary):
+                    destination.unlink()
+            except OSError:
+                cleanup_incomplete = True
+        if cleanup_incomplete:
+            print(
+                "treage: cleanup incomplete. Check the output paths.", file=sys.stderr
+            )
         raise
 
 

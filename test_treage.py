@@ -306,6 +306,42 @@ class DecryptionTests(FileTests):
         self.assertIn("pair", self.err.getvalue())
         self.assertNotIn("passphrase", self.err.getvalue())
 
+    def test_cleanup_failure_preserves_age_error_and_warns_about_plaintext(
+        self,
+    ) -> None:
+        def fail(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            result = self.process(args, **kwargs)
+            if args[0] == "age":
+                raise subprocess.CalledProcessError(17, args, stderr=IDENTITY)
+            return result
+
+        self.subprocess_run.side_effect = fail
+        for operation in ("unlink", "lstat"):
+            with self.subTest(operation=operation):
+                error = PermissionError(errno.EACCES, IDENTITY.decode())
+                with patch.object(Path, operation, side_effect=error):
+                    self.assertNotEqual(
+                        self.invoke(["-d", "--", str(self.ciphertext)]), 0
+                    )
+                diagnostic = self.err.getvalue()
+                self.assertIn("age failed with status 17", diagnostic)
+                self.assertIn("temporary file", diagnostic)
+                self.assertIn("plaintext", diagnostic)
+                self.assertNotIn(IDENTITY.decode(), diagnostic)
+                self.assertFalse(self.source.exists())
+                remaining = Path(self.subprocess_run.call_args.kwargs["stdout"].name)
+                self.assertEqual(remaining.read_bytes(), b"plaintext")
+                remaining.unlink()
+
+    def test_cleanup_failure_after_publication_returns_an_error(self) -> None:
+        error = PermissionError(errno.EACCES, IDENTITY.decode())
+        with patch.object(Path, "unlink", side_effect=error):
+            self.assertNotEqual(self.invoke(["-d", "--", str(self.ciphertext)]), 0)
+        self.assertEqual(self.source.read_bytes(), b"plaintext")
+        self.assertIn("temporary file", self.err.getvalue())
+        self.assertIn("plaintext", self.err.getvalue())
+        self.assertNotIn(IDENTITY.decode(), self.err.getvalue())
+
     def test_conflicting_operations_are_usage_errors(self) -> None:
         with self.assertRaises(SystemExit) as exit:
             self.invoke(["-d", str(self.ciphertext.absolute()), "--encrypt"])
@@ -358,6 +394,15 @@ class DecryptionTests(FileTests):
                 self.device.client.get_default_client.return_value.__exit__.assert_called_once()
                 self.device.reset_mock()
                 self.subprocess_run.assert_not_called()
+
+    def test_webusb_string_errno_is_not_exposed(self) -> None:
+        self.device.client.get_default_client.side_effect = OSError(
+            "Cannot open device", IDENTITY.decode()
+        )
+        self.assert_failure("connection")
+        self.assertIn("I/O error", self.err.getvalue())
+        self.assertNotIn("Cannot open device", self.err.getvalue())
+        self.subprocess_run.assert_not_called()
 
     def test_webusb_disconnect_while_opening_hides_device_diagnostics(self) -> None:
         class USBError(Exception):
@@ -626,9 +671,17 @@ class EncryptionTests(FileTests):
         self.assertEqual(self.source.read_bytes(), b"source")
 
     def test_reports_missing_dependencies(self) -> None:
+        def missing(
+            args: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            if args[0] == tool:
+                raise FileNotFoundError(errno.ENOENT, "missing", tool)
+            return self.process(args, **kwargs)
+
+        self.subprocess_run.side_effect = missing
         for tool in ("age-keygen", "age"):
-            self.subprocess_run.side_effect = FileNotFoundError(2, "missing", tool)
-            self.assert_failure(tool)
+            with self.subTest(tool=tool):
+                self.assert_failure(f"Check {tool} on PATH")
         self.subprocess_run.side_effect = self.process
         with patch.dict("sys.modules", trezorlib=None):
             self.assert_failure("trezor")
@@ -699,6 +752,31 @@ class EncryptionTests(FileTests):
 
         self.subprocess_run.side_effect = interrupted
         self.assert_failure("cancel")
+
+    def test_rollback_continues_after_one_unlink_fails(self) -> None:
+        lstat, unlink = Path.lstat, Path.unlink
+        fail_check = True
+
+        def check(path: Path) -> os.stat_result:
+            nonlocal fail_check
+            if path == self.ciphertext and self.metadata.exists() and fail_check:
+                fail_check = False
+                raise OSError(errno.EIO, IDENTITY.decode())
+            return lstat(path)
+
+        def remove(path: Path) -> None:
+            if path == self.ciphertext:
+                raise PermissionError(errno.EACCES, IDENTITY.decode())
+            unlink(path)
+
+        with patch.object(Path, "lstat", check), patch.object(Path, "unlink", remove):
+            self.assertNotEqual(self.invoke(["--", str(self.source)]), 0)
+        self.assertFalse(self.metadata.exists())
+        self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
+        self.assertEqual(self.source.read_bytes(), b"source")
+        self.assertIn(os.strerror(errno.EIO), self.err.getvalue())
+        self.assertIn("cleanup incomplete", self.err.getvalue())
+        self.assertNotIn(IDENTITY.decode(), self.err.getvalue())
 
     def test_collision_during_publication_rolls_back_only_our_output(self) -> None:
         link = os.link
