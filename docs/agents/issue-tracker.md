@@ -25,6 +25,19 @@ create a GitHub issue.
 When a skill requests fetching a ticket, read the issue
 including its comments and labels.
 
+## Parent references
+
+Use GitHub sub-issues to link each child to its parent. Start the
+child issue body with a `Parent` section as shown below. Put only
+the parent reference in a list item so GitHub shows its current
+title and status automatically.
+
+```markdown
+## Parent
+
+- #1
+```
+
 ## Pull requests
 
 PRs as a request surface: no.
