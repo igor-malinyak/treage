@@ -23,14 +23,14 @@ HYBRID_IDENTITY = re.compile(rb"AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58}")
 PADDING = b"\x03" * 3
 
 RECOVERY = [
-    "Use this `.treage` file and the matching `.age` file with the same Trezor wallet.",
+    "Use this .treage file and the matching .age file with the same Trezor wallet.",
     "Use the same passphrase if set. Check the label on the device before approval.",
-    "Pipe `trezorctl crypto decrypt-keyvalue` output to a trusted process.",
-    "Use `derivationPath` as `--address` and `prompt` as `--prompt`.",
-    "Pass `label` as `KEY` and `encryptedPrivateKey` as `VALUE`.",
+    "Pipe 'trezorctl crypto decrypt-keyvalue' output to a trusted process.",
+    "Use derivationPath as --address and prompt as --prompt.",
+    "Pass label as KEY and encryptedPrivateKey as VALUE.",
     "Remove the final LF or CRLF, then check and strip PKCS#7 padding (hex 03 03 03).",
-    "Check one 77-byte hybrid age identity with `age-keygen -y`.",
-    "Pipe the same private key to `age -d -i -` with the `.age` file as input.",
+    "Check one 77-byte hybrid age identity with 'age-keygen -y'.",
+    "Pipe the same private key to 'age -d -i -' with the .age file as input.",
     "Never display or save the private key.",
 ]
 

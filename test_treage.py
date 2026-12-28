@@ -629,7 +629,7 @@ class EncryptionTests(FileTests):
         self.assertTrue(
             all(isinstance(line, str) and len(line) <= 88 for line in lines)
         )
-        instructions = " ".join(lines).replace("`", "")
+        instructions = " ".join(lines).translate(str.maketrans("", "", "'\"`"))
         for text in (
             ".treage",
             ".age",
