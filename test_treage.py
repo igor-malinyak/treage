@@ -8,10 +8,15 @@ import subprocess
 import unittest
 import warnings
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
+
+from trezorlib.client import AppManifest
+from trezorlib.thp.client import TrezorClientThp
+from trezorlib.thp.credentials import StaticCredential
 
 import treage
 
@@ -30,6 +35,10 @@ class CommandTests(unittest.TestCase):
                 if flag == "--help":
                     self.assertIn("--output", out.getvalue())
                     self.assertIn("--metadata", out.getvalue())
+                    self.assertIn("-p, --pair", out.getvalue())
+                    self.assertIn("-f, --forget", out.getvalue())
+                    self.assertIn("treage -p", out.getvalue())
+                    self.assertIn("THP", out.getvalue())
             run.assert_not_called()
 
 
@@ -70,7 +79,17 @@ class FileTests(unittest.TestCase):
         self.device.exceptions.Cancelled = Cancelled
         self.device.misc.encrypt_keyvalue.return_value = b"\xba" * 80
         self.ui = MagicMock(PIN_MATRIX_DESCRIPTION="PIN layout")
-        modules = {"trezorlib": self.device, "trezorlib.cli.ui": self.ui}
+        self.credential_store = MagicMock()
+        self.store = self.credential_store.return_value
+        self.pairing = MagicMock()
+        modules = {
+            "trezorlib": self.device,
+            "trezorlib.cli.ui": self.ui,
+            "trezorlib.thp.pairing": self.pairing,
+            "trezorlib.cli.credentials": MagicMock(
+                CredentialStore=self.credential_store
+            ),
+        }
         self.enterContext(patch.dict("sys.modules", modules))
         self.fail_age = False
         self.expected_key = IDENTITY
@@ -95,6 +114,223 @@ class FileTests(unittest.TestCase):
         self, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
         raise AssertionError(args)
+
+
+class PairingTests(FileTests):
+    def setUp(self) -> None:
+        super().setUp()
+        self.credential = StaticCredential(b"T" * 32, b"H" * 32, b"paired")
+        self.pairing.default_pairing_flow.return_value = self.credential
+        self.saved: list[StaticCredential] = []
+        self.store.add.side_effect = lambda item: self.saved.insert(0, item)
+        self.store.list.side_effect = self.saved.copy
+        self.store.clear.side_effect = self.saved.clear
+        self.device.client.AppManifest.side_effect = AppManifest
+        self.device.client.get_client.side_effect = self.connect
+        self.device.misc.decrypt_keyvalue.return_value = IDENTITY + b"\x03" * 3
+
+    def connect(self, app: AppManifest, transport: object) -> MagicMock:
+        self.assertEqual(app.app_name, "Treage")
+        device = MagicMock(spec=TrezorClientThp)
+        device.pairing = MagicMock(opened=False)
+        device.pairing.is_paired.return_value = False
+        # trezorlib offers only the first credential matching this device.
+        for item in app.get_credentials():
+            if item.trezor_pubkey == self.credential.trezor_pubkey:
+                device.pairing.is_paired.return_value = (
+                    item.host_privkey == self.credential.host_privkey
+                    and item.credential == self.credential.credential
+                )
+                break
+        return device
+
+    def process(
+        self, args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[:2] == ["age-keygen", "-pq"]:
+            return subprocess.CompletedProcess(args, 0, stdout=self.key)
+        if args[0] == "age":
+            kwargs["stdout"].write(b"ciphertext" if "-e" in args else b"source")
+        return subprocess.CompletedProcess(args, 0)
+
+    def test_forget_clears_only_treage_pairings_without_a_device_or_age(self) -> None:
+        self.saved.extend(
+            [self.credential, replace(self.credential, trezor_pubkey=b"B" * 32)]
+        )
+        for flag in ("-f", "--forget"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.invoke([flag]), 0)
+                self.credential_store.assert_called_with(
+                    app_name="Treage", config_appname="treage"
+                )
+                self.assertEqual(self.saved, [])
+                self.assertEqual(self.source.read_bytes(), b"source")
+        self.device.client.get_transport.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+    def test_pairing_flags_report_the_conflicting_file_argument(self) -> None:
+        for flag, name in [("-p", "-p/--pair"), ("--forget", "-f/--forget")]:
+            for args, conflict in [
+                (["backup.zip"], "file"),
+                (["-o", "result"], "-o/--output"),
+                (["--metadata", "info"], "-m/--metadata"),
+            ]:
+                with self.subTest(flag=flag, args=args):
+                    with self.assertRaises(SystemExit) as error:
+                        self.invoke([flag, *args])
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(
+                        f"argument {conflict}: not allowed with argument {name}",
+                        self.err.getvalue(),
+                    )
+        self.credential_store.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
+
+    def test_rejects_conflicting_operations_and_missing_files(self) -> None:
+        for args in (
+            ["-p", "--forget"],
+            ["-f", "-e"],
+            ["-df"],
+            ["--pair", "-d"],
+            ["-ep"],
+            [],
+            ["--encrypt"],
+            ["--decrypt"],
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as error:
+                    self.invoke(args)
+                self.assertEqual(error.exception.code, 2)
+        self.credential_store.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
+    def test_pair_saves_immediately_without_a_file_or_age(self) -> None:
+        def pair(controller: object, **options: Any) -> StaticCredential:
+            self.assertTrue(options["request_credential"])
+            self.assertEqual(options["code_entry_callback"](), "654321")
+            return self.credential
+
+        self.pairing.default_pairing_flow.side_effect = pair
+        with patch("getpass.getpass", return_value="654321") as prompt:
+            self.assertEqual(self.invoke(["--pair"]), 0)
+        prompt.assert_called_once_with("Enter code from Trezor: ")
+        self.subprocess_run.assert_not_called()
+        self.device.client.get_default_session.assert_not_called()
+        self.credential_store.assert_called_with(
+            app_name="Treage", config_appname="treage"
+        )
+        self.assertEqual(self.saved, [self.credential])
+        self.assertIn("saved", self.out.getvalue())
+
+    def test_unpaired_file_operations_stop_without_starting_pairing(self) -> None:
+        self.assertEqual(self.invoke([str(self.source)]), 1)
+        self.assertIn("treage -p", self.err.getvalue())
+        self.assertNotIn(
+            "age", [call.args[0][0] for call in self.subprocess_run.call_args_list]
+        )
+        self.assertEqual(set(Path(".").iterdir()), {self.source})
+        self.assertEqual(self.invoke(["-p"]), 0)
+        self.assertEqual(self.invoke([str(self.source)]), 0)
+        self.source.unlink()
+        self.assertEqual(self.invoke(["--forget"]), 0)
+        self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 1)
+        self.assertIn("treage -p", self.err.getvalue())
+        self.assertEqual(set(Path(".").iterdir()), {self.ciphertext, self.metadata})
+        self.pairing.default_pairing_flow.assert_called_once()
+        self.device.misc.decrypt_keyvalue.assert_not_called()
+
+    def test_store_errors_explain_how_to_retry_without_exposing_secrets(self) -> None:
+        for flag, operation, message in [
+            ("-p", self.store.list, "read"),
+            ("-p", self.store.add, "save"),
+            ("-f", self.store.clear, "clear"),
+        ]:
+            with self.subTest(message=message):
+                operation.side_effect = PermissionError("secret")
+                self.assertEqual(self.invoke([flag]), 1)
+                self.assertIn(message, self.err.getvalue())
+                self.assertIn("credential store", self.err.getvalue())
+                self.assertIn("retry", self.err.getvalue())
+                self.assertNotIn("secret", self.err.getvalue())
+                self.assertEqual(self.out.getvalue(), "")
+                self.assertEqual(self.saved, [])
+                self.store.list.side_effect = self.saved.copy
+
+    def test_forget_requires_trezorlib(self) -> None:
+        with patch.dict("sys.modules", {"trezorlib.cli.credentials": None}):
+            self.assertEqual(self.invoke(["-f"]), 1)
+        self.assertIn("trezor~=0.20.1", self.err.getvalue())
+
+    def test_error_reading_a_matched_credential_is_reported_safely(self) -> None:
+        entry = MagicMock(trezor_pubkey=self.credential.trezor_pubkey)
+        for error in (Exception, PermissionError):
+            with self.subTest(error=error):
+                type(entry).host_privkey = PropertyMock(side_effect=error("secret"))
+                self.store.list.side_effect = [[entry]]
+                self.assertEqual(self.invoke([str(self.source)]), 1)
+                self.assertIn("credential store", self.err.getvalue())
+                self.assertIn("retry", self.err.getvalue())
+                self.assertNotIn("secret", self.err.getvalue())
+                self.assertEqual(set(Path(".").iterdir()), {self.source})
+        self.pairing.default_pairing_flow.assert_not_called()
+
+    def test_invalid_pairing_code_is_not_echoed_or_mistaken_for_a_pin(self) -> None:
+        def pair(controller: object, **options: Any) -> None:
+            options["code_entry_callback"]()
+            self.fail("Invalid code submitted")
+
+        self.pairing.default_pairing_flow.side_effect = pair
+        with patch("getpass.getpass", return_value="1234X6"):
+            self.assertEqual(self.invoke(["-p"]), 1)
+        self.assertIn("six-digit", self.err.getvalue())
+        self.assertIn("treage -p", self.err.getvalue())
+        self.assertNotIn("1234X6", self.err.getvalue())
+        self.store.add.assert_not_called()
+
+    def test_cancelled_pairing_leaves_no_credential(self) -> None:
+        self.pairing.default_pairing_flow.side_effect = Cancelled("secret")
+        self.assertEqual(self.invoke(["-p"]), 1)
+        self.assertIn("cancel", self.err.getvalue())
+        self.assertNotIn("secret", self.err.getvalue())
+        self.store.add.assert_not_called()
+
+    def test_pairing_is_reused_and_can_be_replaced_after_rejection(self) -> None:
+        self.assertEqual(self.invoke(["-p"]), 0)
+        self.assertEqual(self.invoke([str(self.source)]), 0)
+        self.source.unlink()
+        for path in (self.ciphertext, self.metadata):
+            self.assertNotIn(self.credential.host_privkey.hex(), path.read_text())
+        self.credential = replace(self.credential, credential=b"replacement")
+        self.pairing.default_pairing_flow.return_value = self.credential
+        self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 1)
+        self.assertIn("treage -p", self.err.getvalue())
+        self.assertFalse(self.source.exists())
+        self.pairing.default_pairing_flow.assert_called_once()
+        self.assertEqual(self.invoke(["-p"]), 0)
+        self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
+        self.assertEqual(self.source.read_bytes(), b"source")
+        self.assertEqual(self.pairing.default_pairing_flow.call_count, 2)
+        self.assertEqual(self.store.add.call_count, 2)
+
+    def test_pair_is_idempotent_on_a_paired_device(self) -> None:
+        self.assertEqual(self.invoke(["-p"]), 0)
+        self.assertEqual(self.invoke(["--pair"]), 0)
+        self.assertIn("already paired", self.out.getvalue())
+        self.pairing.default_pairing_flow.assert_called_once()
+        self.store.add.assert_called_once_with(self.credential)
+
+    def test_non_thp_device_never_needs_storage_or_pairing(self) -> None:
+        self.device.client.get_client.side_effect = None
+        self.device.client.get_client.return_value.pairing.is_paired.return_value = True
+        self.assertEqual(self.invoke(["-p"]), 0)
+        self.assertIn("No pairing needed", self.out.getvalue())
+        Path("pair").write_bytes(b"source")
+        self.assertEqual(self.invoke(["pair"]), 0)
+        self.assertEqual(self.invoke(["-d", "pair.age", "-o", "restored"]), 0)
+        self.assertEqual(Path("restored").read_bytes(), b"source")
+        self.credential_store.assert_not_called()
+        self.pairing.default_pairing_flow.assert_not_called()
 
 
 class DecryptionTests(FileTests):
@@ -125,7 +361,7 @@ class DecryptionTests(FileTests):
         self.metadata.symlink_to(self.ciphertext)
         self.assertNotEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
         self.assertIn("different", self.err.getvalue())
-        self.device.client.get_default_client.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
         self.assertFalse(self.source.exists())
 
     def test_output_override_keeps_metadata_beside_the_ciphertext(self) -> None:
@@ -268,14 +504,14 @@ class DecryptionTests(FileTests):
                     self.assert_failure(field)
                     if value == "\udfff":
                         self.assertIn("Unicode", self.err.getvalue())
-                    self.device.client.get_default_client.assert_not_called()
+                    self.device.client.get_transport.assert_not_called()
                     self.subprocess_run.assert_not_called()
 
     def test_metadata_limit_is_one_mib(self) -> None:
         data = self.metadata.read_bytes().ljust(1024 * 1024)
         self.metadata.write_bytes(data + b" ")
         self.assert_failure("1 MiB")
-        self.device.client.get_default_client.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
         self.metadata.write_bytes(data)
         self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
 
@@ -284,7 +520,7 @@ class DecryptionTests(FileTests):
             with self.subTest(size=len(data)):
                 self.metadata.write_bytes(data)
                 self.assert_failure("metadata")
-                self.device.client.get_default_client.assert_not_called()
+                self.device.client.get_transport.assert_not_called()
 
     def test_rejects_invalid_padding_or_identity_before_starting_a_process(
         self,
@@ -362,7 +598,7 @@ class DecryptionTests(FileTests):
                 with self.assertRaises(SystemExit) as exit:
                     self.invoke([first, str(self.ciphertext.absolute()), last])
                 self.assertEqual(exit.exception.code, 2)
-        self.device.client.get_default_client.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
         self.subprocess_run.assert_not_called()
 
     def test_existing_plaintext_or_link_prevents_device_access(self) -> None:
@@ -374,7 +610,7 @@ class DecryptionTests(FileTests):
         self.source.symlink_to("missing")
         self.assertNotEqual(self.invoke(args), 0)
         self.assertEqual(self.source.readlink(), Path("missing"))
-        self.device.client.get_default_client.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
         self.subprocess_run.assert_not_called()
 
     def test_requires_usable_default_paths_and_regular_metadata(self) -> None:
@@ -390,7 +626,7 @@ class DecryptionTests(FileTests):
         self.metadata.mkdir()
         self.assertNotEqual(self.invoke(args), 0)
         self.assertIn("metadata", self.err.getvalue())
-        self.device.client.get_default_client.assert_not_called()
+        self.device.client.get_transport.assert_not_called()
 
     def test_refusal_or_disconnect_releases_the_session(self) -> None:
         for error, message in [
@@ -405,12 +641,12 @@ class DecryptionTests(FileTests):
                 self.assert_failure(message)
                 session = self.device.client.get_default_session.return_value
                 session.close.assert_called_once_with()
-                self.device.client.get_default_client.return_value.__exit__.assert_called_once()
+                self.device.client.get_client.return_value.__exit__.assert_called_once()
                 self.device.reset_mock()
                 self.subprocess_run.assert_not_called()
 
     def test_webusb_string_errno_is_not_exposed(self) -> None:
-        self.device.client.get_default_client.side_effect = OSError(
+        self.device.client.get_client.side_effect = OSError(
             "Cannot open device", IDENTITY.decode()
         )
         self.assert_failure("connection")
@@ -426,9 +662,7 @@ class DecryptionTests(FileTests):
             pass
 
         with patch.dict("sys.modules", usb1=MagicMock(USBError=USBError)):
-            self.device.client.get_default_client.side_effect = USBErrorNoDevice(
-                IDENTITY
-            )
+            self.device.client.get_client.side_effect = USBErrorNoDevice(IDENTITY)
             self.assert_failure("USB connection")
         self.device.client.get_default_session.assert_not_called()
         self.subprocess_run.assert_not_called()
@@ -670,7 +904,7 @@ class EncryptionTests(FileTests):
             with self.subTest(key=key):
                 self.key = key
                 self.assert_failure("age-keygen")
-                self.device.client.get_default_client.assert_not_called()
+                self.device.client.get_transport.assert_not_called()
 
     def test_each_explicit_encryption_uses_a_fresh_key_only_in_the_pipe(self) -> None:
         filename = str(self.source.absolute())
@@ -755,10 +989,11 @@ class EncryptionTests(FileTests):
         )
         self.assert_failure("age-keygen")
         self.assertIn("status 17", self.err.getvalue())
+        self.device.client.get_transport.assert_not_called()
         self.subprocess_run.side_effect = self.process
         self.fail_age = True
         self.assert_failure("age")
-        self.device.client.get_default_client.assert_not_called()
+        self.device.client.get_default_session.return_value.close.assert_called_once_with()
 
     def test_trezor_failure_or_cancellation_releases_the_session(self) -> None:
         for exc, message in [
@@ -777,14 +1012,13 @@ class EncryptionTests(FileTests):
 
     def test_prompts_for_pin_and_confirms_host_passphrase(self) -> None:
         def unlock(*args: Any, **kwargs: Any) -> MagicMock:
-            callbacks = self.device.client.get_default_client.call_args.kwargs
+            callbacks = self.device.client.AppManifest.call_args.kwargs
             self.assertEqual(callbacks["pin_callback"](object()), "123")
-            self.assertEqual(callbacks["code_entry_callback"](), "654321")
             self.assertEqual(kwargs["passphrase_callback"](), "wallet")
             return MagicMock()
 
         self.device.client.get_default_session.side_effect = unlock
-        answers = ["cvb", "654321", "wallet", "wallet"]
+        answers = ["cvb", "wallet", "wallet"]
         with patch("getpass.getpass", side_effect=answers) as prompt:
             self.assertEqual(self.invoke([str(self.source)]), 0)
         self.assertIn("PIN layout", self.err.getvalue())
@@ -792,19 +1026,18 @@ class EncryptionTests(FileTests):
             [call.args[0] for call in prompt.call_args_list],
             [
                 "Please enter current PIN: ",
-                "Enter code from Trezor: ",
                 "Passphrase required: ",
                 "Confirm your passphrase: ",
             ],
         )
         self.metadata.unlink()
         self.ciphertext.unlink()
-        with patch("getpass.getpass", side_effect=["123", "654321", "wallet", "wrong"]):
+        with patch("getpass.getpass", side_effect=["123", "wallet", "wrong"]):
             self.assert_failure("match")
 
     def test_invalid_pin_positions_never_reach_the_device(self) -> None:
         def unlock(*args: Any, **kwargs: Any) -> None:
-            callbacks = self.device.client.get_default_client.call_args.kwargs
+            callbacks = self.device.client.AppManifest.call_args.kwargs
             callbacks["pin_callback"](object())
             self.fail("Accepted invalid PIN positions")
 
@@ -916,7 +1149,7 @@ class EncryptionTests(FileTests):
         self.assertEqual(logging.root.manager.disable, level)
 
     def test_old_trezorlib_needs_an_upgrade(self) -> None:
-        del self.device.client.get_default_session
+        del self.device.client.get_client
         self.assert_failure("trezor")
 
     def test_device_echo_does_not_expose_the_identity_in_metadata(self) -> None:

@@ -9,13 +9,19 @@ import re
 import subprocess
 import sys
 import warnings
-from collections.abc import Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import IO, Literal
+from typing import IO, TYPE_CHECKING, Literal
 from unicodedata import normalize
 
+if TYPE_CHECKING:
+    from trezorlib.cli.credentials import CredentialStore
+    from trezorlib.client import TrezorClient
+    from trezorlib.thp.credentials import Credential
+
+INSTALL_TREZOR = "Install trezor~=0.20.1 in this Python environment."
 DERIVATION_PATH = "m/10011'/0'"
 MAX_METADATA_BYTES = 1024 * 1024
 HYBRID_IDENTITY = re.compile(rb"AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58}")
@@ -100,23 +106,40 @@ def _passphrase() -> str:
     return first
 
 
-def _call_trezor(
-    operation: Literal["encrypt", "decrypt"],
-    value: bytes,
-    path: str,
-    label: str,
-    *,
-    ask_on_encrypt: bool = False,
-) -> bytes:
+@contextmanager
+def _credential_store(action: str) -> Generator["CredentialStore", None, None]:
     try:
-        from trezorlib import client, exceptions, misc, tools
+        from trezorlib.cli.credentials import CredentialStore
+    except ImportError as exc:
+        raise TreageError(INSTALL_TREZOR) from exc
+
+    try:
+        yield CredentialStore(app_name="Treage", config_appname="treage")
+    # Avoid exposing backend error details that might contain sensitive data.
+    except Exception as exc:
+        raise TreageError(
+            f"Could not {action} Treage pairing data. "
+            "Check the credential store and its permissions, then retry."
+        ) from exc
+
+
+def _load_credentials() -> Collection["Credential"]:
+    with _credential_store("read") as store:
+        return store.list()
+
+
+@contextmanager
+def _trezor() -> Generator["TrezorClient", None, None]:
+    try:
+        from trezorlib import client, exceptions
         from trezorlib.cli.ui import PIN_MATRIX_DESCRIPTION, ClickUI
+        from trezorlib.thp.client import TrezorClientThp
 
-        get_session = client.get_default_session
+        get_client = client.get_client
     except (ImportError, AttributeError) as exc:
-        raise TreageError("Install trezor 0.20.2 in this Python environment.") from exc
+        raise TreageError(INSTALL_TREZOR) from exc
 
-    def pin(_: object) -> str:
+    def _pin(_: object) -> str:
         print(PIN_MATRIX_DESCRIPTION, file=sys.stderr)
         entry = _hidden_input("Please enter current PIN: ")
         if re.fullmatch("[ertdfgcvb]+", entry):
@@ -125,18 +148,98 @@ def _call_trezor(
             raise TreageError("Use only PIN positions from one layout.")
         return entry
 
-    # trezorlib's packet logging can include the padded private key.
-    previous_level = logging.root.manager.disable
     try:
-        logging.disable(logging.CRITICAL)
+        transport = client.get_transport(os.getenv("TREZOR_PATH"), prefix_search=True)
+        app = client.AppManifest(
+            app_name="Treage",
+            credentials=_load_credentials,
+            pin_callback=_pin,
+            button_callback=ClickUI().button_request,
+        )
+        device = get_client(app, transport)
+        device.connect()
+        try:
+            yield device
+        finally:
+            # Interrupted code entry can leave trezorlib's pairing session open.
+            if isinstance(device, TrezorClientThp) and device.pairing.opened:
+                device.pairing.abort()
+    except exceptions.Cancelled as exc:
+        raise TreageError("Trezor operation cancelled.") from exc
+    except OSError as exc:
+        raise TreageError(
+            f"Trezor failed. {_io_reason(exc)}. "
+            "Check the connection and credential store, then retry."
+        ) from exc
+    # Only WebUSB loads usb1. Its open call can raise USBError directly.
+    except getattr(sys.modules.get("usb1"), "USBError", ()) as exc:
+        raise TreageError("Trezor failed. Check the USB connection.") from exc
+    except TreageError:
+        raise
+    # trezorlib reads credentials lazily. Backend exceptions can include secrets.
+    except Exception as exc:
+        raise TreageError(
+            "Trezor failed. Check the connection, credential store, PIN "
+            "and wallet settings, then retry."
+        ) from exc
+
+
+def _pairing_code() -> str:
+    code = _hidden_input("Enter code from Trezor: ")
+    if not re.fullmatch("[0-9]{6}", code):
+        raise TreageError(
+            "Run 'treage -p' again and enter the six-digit code shown on your Trezor."
+        )
+    return code
+
+
+def _pair() -> None:
+    with _trezor() as device:
+        from trezorlib.thp.client import TrezorClientThp
+        from trezorlib.thp.pairing import default_pairing_flow
+
+        if not isinstance(device, TrezorClientThp):
+            print("No pairing needed.")
+            return
+        if device.pairing.is_paired():
+            device.pairing.finish()
+            print("Treage is already paired.")
+            return
+        credential = default_pairing_flow(
+            device.pairing,
+            code_entry_callback=_pairing_code,
+            request_credential=True,
+        )
+        with _credential_store("save") as store:
+            store.add(credential)
+        print("Treage pairing saved.")
+
+
+def _forget() -> None:
+    with _credential_store("clear") as store:
+        store.clear()
+    print("Treage pairings forgotten on this host.")
+
+
+def _call_trezor(
+    operation: Literal["encrypt", "decrypt"],
+    value: bytes,
+    path: str,
+    label: str,
+    *,
+    ask_on_encrypt: bool = False,
+) -> bytes:
+    with _trezor() as device:
+        from trezorlib import client, misc, tools
+
+        if not device.pairing.is_paired():
+            raise TreageError("Trezor pairing required. Run 'treage -p'.")
+        device.pairing.finish()
         with (
-            client.get_default_client(
-                "Treage",
-                pin_callback=pin,
-                code_entry_callback=lambda: _hidden_input("Enter code from Trezor: "),
-                button_callback=ClickUI().button_request,
-            ) as device,
-            closing(get_session(device, passphrase_callback=_passphrase)) as session,
+            device,
+            closing(
+                client.get_default_session(device, passphrase_callback=_passphrase)
+            ) as session,
         ):
             match operation:
                 case "encrypt":
@@ -151,21 +254,6 @@ def _call_trezor(
                 ask_on_encrypt=ask_on_encrypt,
                 ask_on_decrypt=True,
             )
-    except exceptions.Cancelled as exc:
-        raise TreageError("Trezor operation cancelled.") from exc
-    except OSError as exc:
-        raise TreageError(
-            f"Trezor failed. {_io_reason(exc)}. Check the connection."
-        ) from exc
-    # Only WebUSB loads usb1. Its open call can raise USBError directly.
-    except getattr(sys.modules.get("usb1"), "USBError", ()) as exc:
-        raise TreageError("Trezor failed. Check the USB connection.") from exc
-    except (exceptions.TrezorException, RuntimeError, ValueError, EOFError) as exc:
-        raise TreageError(
-            "Trezor failed. Check the connection, PIN and wallet settings."
-        ) from exc
-    finally:
-        logging.disable(previous_level)
 
 
 @contextmanager
@@ -348,16 +436,16 @@ def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> No
         _temporary_output(ciphertext.parent) as data,
         _temporary_output(metadata.parent) as info,
     ):
-        _run_age(
-            ["age", "-e", "-i", "-", str(source.absolute())],
-            identity=identity,
-            stdout=data,
-        )
         encrypted = _call_trezor("encrypt", identity + PADDING, DERIVATION_PATH, label)
         if len(encrypted) != 80 or identity in encrypted:
             raise TreageError(
                 "Invalid encrypted private key. Check your Trezor and retry."
             )
+        _run_age(
+            ["age", "-e", "-i", "-", str(source.absolute())],
+            identity=identity,
+            stdout=data,
+        )
         document = json.dumps(
             {
                 "version": 1,
@@ -383,27 +471,38 @@ def _file_path(value: str) -> Path:
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and return its exit status. argparse exits for help and usage."""
     parser = argparse.ArgumentParser(
-        prog="treage", description=__doc__, allow_abbrev=False
+        prog="treage",
+        description=__doc__,
+        allow_abbrev=False,
+        epilog=(
+            "Run 'treage -p' once before using a Trezor that supports the "
+            "Trezor–Host Protocol (THP)."
+        ),
     )
     parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
     operations = parser.add_mutually_exclusive_group()
-    operations.add_argument(
-        "-e",
-        "--encrypt",
-        dest="operation",
-        action="store_const",
-        const=_encrypt,
-        help="encrypt (default)",
+
+    def add_operation(
+        short: str,
+        long: str,
+        handler: Callable[..., None],
+        help: str,
+    ) -> None:
+        operations.add_argument(
+            short,
+            long,
+            dest="operation",
+            action="store_const",
+            const=(handler, f"{short}/{long}"),
+            help=help,
+        )
+
+    add_operation("-e", "--encrypt", _encrypt, "encrypt file (default)")
+    add_operation("-d", "--decrypt", _decrypt, "decrypt file")
+    add_operation(
+        "-p", "--pair", _pair, "pair with a Trezor and save the pairing locally"
     )
-    operations.add_argument(
-        "-d",
-        "--decrypt",
-        dest="operation",
-        action="store_const",
-        const=_decrypt,
-        help="decrypt",
-    )
-    parser.set_defaults(operation=_encrypt)
+    add_operation("-f", "--forget", _forget, "forget all Treage pairings on this host")
     parser.add_argument(
         "-o", "--output", type=_file_path, help="ciphertext or plaintext destination"
     )
@@ -413,12 +512,28 @@ def main(argv: list[str] | None = None) -> int:
         type=_file_path,
         help="metadata file to write on encryption or read on decryption",
     )
-    parser.add_argument("file", type=_file_path)
+    parser.add_argument("file", type=_file_path, nargs="?")
     args = parser.parse_args(argv)
+    operation, flag = args.operation or (_encrypt, None)
+    # Disable logging while handling private keys and pairing credentials.
+    previous_level = logging.root.manager.disable
     try:
+        logging.disable(logging.CRITICAL)
+        if operation in (_pair, _forget):
+            for value, name in (
+                (args.file, "file"),
+                (args.output, "-o/--output"),
+                (args.metadata, "-m/--metadata"),
+            ):
+                if value is not None:
+                    parser.error(f"argument {name}: not allowed with argument {flag}")
+            operation()
+            return 0
+        if args.file is None:
+            parser.error("encryption and decryption require a file")
         if not args.file.is_file():
             raise TreageError("Select an existing regular file.")
-        args.operation(args.file, args.output, args.metadata)
+        operation(args.file, args.output, args.metadata)
     except OSError as exc:
         print(
             f"treage: {_io_reason(exc)}. Cannot read or write files. "
@@ -432,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     except TreageError as exc:
         print(f"treage: {exc}", file=sys.stderr)
         return 1
+    finally:
+        logging.disable(previous_level)
     return 0
 
 

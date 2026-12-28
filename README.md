@@ -13,14 +13,48 @@ your PATH. Use Python 3.11 or later. For example, in a POSIX shell run
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install trezor==0.20.2
+python3 -m pip install 'trezor~=0.20.1'
 python3 treage.py --help
 ```
 
 Activate this environment in each new shell. Treage imports `trezorlib`
 directly, so a separate pipx installation of `trezorctl` alone is insufficient.
+When a message says `treage`, use `python3 treage.py` to run the script.
 Connect a Trezor with SLIP-0011 support. Use a secure terminal and a
 private directory.
+
+## Pair a Trezor
+
+If your device supports the [Trezor–Host Protocol (THP)](https://docs.trezor.io/trezor-firmware/common/thp/specification.html),
+run `-p` (`--pair`) once on each host before encrypting or decrypting.
+Devices without THP can skip this step.
+
+```sh
+python3 treage.py -p
+```
+
+Check the application name `Treage` on the Trezor and enter the six-digit
+code from its screen in the terminal when prompted. This step is separate
+from Bluetooth pairing in the operating system. It works without Trezor
+Suite, trezorctl or the age tools.
+
+Treage stores pairing credentials through Python's
+[keyring](https://keyring.readthedocs.io/). Their protection depends on
+the configured backend. Treage never saves your PIN, passphrase, pairing
+code or unencrypted age identity.
+
+The pairing code is only needed when pairing. The Trezor can still ask
+you to approve a connection, unlock with your PIN, select a wallet, enter
+a passphrase or approve private key release. Treage never requests THP
+autoconnect.
+
+Run `-p` again if the pairing is missing or the device rejects it.
+The `-f` (`--forget`) command forgets all Treage pairings on this host,
+but a backend error can leave individual entries in `keyring`.
+
+```sh
+python3 treage.py -f
+```
 
 ## Encrypt and back up
 
@@ -40,6 +74,10 @@ even if you rename both files. Recovery requires the same wallet and
 passphrase, if enabled. Verify a restore before relying on the backup.
 
 ## Decrypt
+
+On a new host, pair the Trezor there first if it supports THP. Use the
+same wallet and passphrase as before. The original host's pairing is
+never part of the backup and is unnecessary for recovery.
 
 Place the pair in a trusted directory where `backup.zip` does not exist and run
 
@@ -104,11 +142,11 @@ operation finishes. An interrupted encryption may leave only one of the
 two files.
 
 Treage was checked on macOS 27.2.1 (arm64)
-with Python 3.13.18, trezor 0.20.2 and age and age-keygen 1.4.0, using
+with Python 3.13.18, trezor 0.20.1 and 0.20.2, and age and age-keygen 1.4.0, using
 a simulated Trezor connection. No physical device was tested. Other
 combinations meeting the prerequisites are expected to work but unverified.
-Run the synthetic unit tests with `python3 -m unittest` without a device
-or age tools.
+Run the synthetic unit tests with `python3 -m unittest` in the Python
+environment above. They need no device, credential store or age tools.
 
 ## License
 
