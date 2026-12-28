@@ -14,6 +14,11 @@ Infer the repository from the Git remote.
 - Manage labels with `gh issue edit`.
 - Close issues with `gh issue close`.
 
+Before closing an implementation issue, verify each acceptance
+criterion against the implementation and update the checklist in
+the issue body with `gh issue edit`. Check only the criteria you
+have verified.
+
 When a skill requests publishing to the issue tracker,
 create a GitHub issue.
 
