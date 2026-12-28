@@ -86,7 +86,10 @@ python3 treage.py -d backup.zip.age
 ```
 
 Check the original label on the Trezor before approving private key release.
+For this example, expect `Treage: private key for backup.zip`.
+Renaming either file leaves the label unchanged.
 If the label is unexpected or you cannot verify it on the display, cancel.
+
 For custom paths, use `-o` (`--output`) and `-m` (`--metadata`) in either mode.
 For example, after moving and renaming the pair, run
 

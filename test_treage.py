@@ -313,6 +313,18 @@ class PairingTests(FileTests):
         self.assertEqual(self.pairing.default_pairing_flow.call_count, 2)
         self.assertEqual(self.store.add.call_count, 2)
 
+    def test_paired_device_receives_the_original_label_after_renaming(self) -> None:
+        self.assertEqual(self.invoke(["-p"]), 0)
+        self.assertEqual(self.invoke([str(self.source)]), 0)
+        self.ciphertext.rename("archive.age")
+        self.metadata.rename("archive.treage")
+
+        self.assertEqual(self.invoke(["-d", "archive.age"]), 0)
+        self.assertEqual(
+            self.device.misc.decrypt_keyvalue.call_args.args[2],
+            "Treage: private key for backup.zip",
+        )
+
     def test_pair_is_idempotent_on_a_paired_device(self) -> None:
         self.assertEqual(self.invoke(["-p"]), 0)
         self.assertEqual(self.invoke(["--pair"]), 0)
@@ -423,7 +435,7 @@ class DecryptionTests(FileTests):
         kwargs["stdout"].write(b"plaintext")
         return subprocess.CompletedProcess(args, 0)
 
-    def test_recovers_renamed_pair_after_confirming_the_original_label(self) -> None:
+    def test_recovers_renamed_pair_after_confirming_the_legacy_label(self) -> None:
         self.assertEqual(self.invoke(["-d", str(self.ciphertext)]), 0)
         self.assertEqual(self.source.read_bytes(), b"plaintext")
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
@@ -455,6 +467,9 @@ class DecryptionTests(FileTests):
             extra={"future": True},
         )
         self.metadata.write_text(json.dumps(self.document), encoding="utf-8")
+        self.ciphertext = self.ciphertext.rename("archive.age")
+        self.metadata.rename("archive.treage")
+        self.source = Path("archive")
         self.assertEqual(self.invoke([str(self.ciphertext.absolute()), "--decrypt"]), 0)
         self.assertEqual(self.source.read_bytes(), b"plaintext")
         self.device.tools.parse_path.assert_called_once_with("m/123'/1h/4")
@@ -749,7 +764,7 @@ class EncryptionTests(FileTests):
         self.assertEqual((data / "archive").read_bytes(), b"ciphertext")
         self.assertEqual(
             json.loads((keys / "-metadata").read_bytes())["label"],
-            "Treage: backup.zip",
+            "Treage: private key for backup.zip",
         )
 
     def test_rejects_aliased_destinations_before_generating_a_key(self) -> None:
@@ -788,7 +803,8 @@ class EncryptionTests(FileTests):
         self.assertEqual(self.invoke(args), 0)
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         self.assertEqual(
-            json.loads(metadata.read_bytes())["label"], "Treage: backup.zip"
+            json.loads(metadata.read_bytes())["label"],
+            "Treage: private key for backup.zip",
         )
         self.assertFalse(self.metadata.exists())
 
@@ -805,7 +821,7 @@ class EncryptionTests(FileTests):
             self.assertEqual(self.invoke(args), 0)
             self.assertEqual(ciphertext.read_bytes(), b"ciphertext")
             document = json.loads(metadata.read_bytes())
-            self.assertEqual(document["label"], "Treage: backup.zip")
+            self.assertEqual(document["label"], "Treage: private key for backup.zip")
         self.assertCountEqual(Path(".").iterdir(), [self.source, directory])
 
     def process(
@@ -830,7 +846,7 @@ class EncryptionTests(FileTests):
         self.assertEqual(self.source.read_bytes(), b"source")
         self.assertEqual(self.ciphertext.read_bytes(), b"ciphertext")
         metadata = self.metadata.read_text(encoding="utf-8")
-        self.assertIn('\n  "label": "Treage: backup.zip"', metadata)
+        self.assertIn('\n  "label": "Treage: private key for backup.zip"', metadata)
         document = json.loads(metadata)
         document.pop("recovery")
         self.assertEqual(
@@ -838,7 +854,7 @@ class EncryptionTests(FileTests):
             {
                 "version": 1,
                 "derivationPath": "m/10011'/0'",
-                "label": "Treage: backup.zip",
+                "label": "Treage: private key for backup.zip",
                 "encryptedPrivateKey": "ba" * 80,
                 "prompt": "decrypt",
             },
@@ -848,7 +864,7 @@ class EncryptionTests(FileTests):
         self.device.misc.encrypt_keyvalue.assert_called_once_with(
             session,
             self.device.tools.parse_path.return_value,
-            "Treage: backup.zip",
+            "Treage: private key for backup.zip",
             IDENTITY + b"\x03\x03\x03",
             ask_on_encrypt=False,
             ask_on_decrypt=True,
@@ -886,7 +902,7 @@ class EncryptionTests(FileTests):
         self.assertEqual(self.invoke(["--", self.source.name]), 0)
         self.assertEqual(Path("-My café.zip.age").read_bytes(), b"ciphertext")
         text = Path("-My café.zip.treage").read_text(encoding="utf-8")
-        self.assertIn('"label": "Treage: -My café.zip"', text)
+        self.assertIn('"label": "Treage: private key for -My café.zip"', text)
         self.assertNotIn(self.source.name, "\n".join(json.loads(text)["recovery"]))
 
     def test_requires_one_native_hybrid_identity(self) -> None:

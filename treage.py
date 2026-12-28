@@ -430,7 +430,7 @@ def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> No
     same_name = _filename_key(ciphertext) == _filename_key(metadata)
     if same_name and ciphertext.parent.samefile(metadata.parent):
         raise TreageError("Choose different paths for ciphertext and metadata.")
-    label = f"Treage: {source.name}"
+    label = f"Treage: private key for {source.name}"
     identity = _generate_identity()
     with (
         _temporary_output(ciphertext.parent) as data,

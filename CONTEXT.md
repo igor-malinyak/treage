@@ -5,7 +5,7 @@ Treage lets people encrypt and decrypt files with age and a connected Trezor.
 ## Language
 
 **Label**:
-The text shown on the Trezor when approving an operation. For new files, Treage uses the original file name, as in `Treage: backup.zip`, and keeps the exact label for recovery.
+The text shown on the Trezor when approving an operation. For new files, Treage uses the original file name in `Treage: private key for <filename>`, as in `Treage: private key for backup.zip`. Recovery uses the exact stored label, including older and custom labels.
 _Avoid_: Password, private key
 
 **Derivation path**:
