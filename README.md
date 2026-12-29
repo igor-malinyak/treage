@@ -3,25 +3,27 @@
 A CLI for using [age](https://github.com/FiloSottile/age) with
 [Trezor](https://trezor.io/) via [SLIP-0011](https://github.com/satoshilabs/slips/blob/master/slip-0011.md).
 
-## Install
+## Requirements
 
-Save `treage.py` on a trusted host. Install the official
-[age tools](https://github.com/FiloSottile/age#installation) 1.3.0 or
-later with hybrid identity support. Put both `age` and `age-keygen` on
-your PATH. Use Python 3.11 or later. For example, in a POSIX shell run
+Use a Trezor and a trusted computer. Work in a private directory and use
+a secure terminal.
 
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install 'trezor~=0.20.1'
-python3 treage.py --help
-```
+- Python 3.11 or later with `trezor[ble]~=0.20.1` installed in the
+  environment that runs `treage.py`.
+- [age and age-keygen](https://github.com/FiloSottile/age#installation)
+  1.3.0 or later with hybrid identity support, both on your PATH for
+  encryption and decryption.
 
-Activate this environment in each new shell. Treage imports `trezorlib`
-directly, so a separate pipx installation of `trezorctl` alone is insufficient.
-When a message says `treage`, use `python3 treage.py` to run the script.
-Connect a Trezor with SLIP-0011 support. Use a secure terminal and a
-private directory.
+Treage detects the device automatically. Choose either connection.
+
+- **USB** — Direct USB access requires libusb 1.0. See the
+  [Trezor setup guide](https://docs.trezor.io/trezor-firmware/python/trezorlib.html)
+  for platform requirements and the [udev rules](https://trezor.io/guides/trezorctl/udev-rules)
+  for Linux.
+- **Bluetooth** — The `[ble]` extra above includes Bluetooth support.
+  Enable Bluetooth on both devices and follow the
+  [Trezor Bluetooth guide](https://trezor.io/guides/trezor-devices/trezor-fundamentals/trezor-bluetooth-connections)
+  to pair with the host.
 
 ## Pair a Trezor
 
@@ -144,12 +146,14 @@ them before starting. Avoid changing the files or output paths until the
 operation finishes. An interrupted encryption may leave only one of the
 two files.
 
-Treage was checked on macOS 27.2.1 (arm64)
-with Python 3.13.18, trezor 0.20.1 and 0.20.2, and age and age-keygen 1.4.0, using
-a simulated Trezor connection. No physical device was tested. Other
-combinations meeting the prerequisites are expected to work but unverified.
-Run the synthetic unit tests with `python3 -m unittest` in the Python
-environment above. They need no device, credential store or age tools.
+Treage was tested with a Trezor Safe 7 over USB and Bluetooth on macOS
+27.2.1 (arm64) with Python 3.13.18, trezor 0.20.2 and age and age-keygen 1.4.0.
+USB pairing and recovery also passed in an Ubuntu 24.04 arm64 VM on
+the same Mac. See the [manual test results](https://github.com/igor-malinyak/treage/issues/1#issuecomment-8169928681).
+
+Run `python3 -m unittest` from the repository root with the `trezor`
+package installed. The tests require no device, credential store or age
+tools.
 
 ## License
 
