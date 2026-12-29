@@ -13,6 +13,7 @@ import sys
 import warnings
 from collections.abc import Callable, Collection, Generator
 from contextlib import closing, contextmanager
+from enum import Enum, auto
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import IO, TYPE_CHECKING, Literal
@@ -53,44 +54,110 @@ def _io_reason(exc: OSError) -> str:
     return f"[Errno {exc.errno}] {os.strerror(exc.errno)}"
 
 
-def _run_age(
-    command: list[str],
-    *,
-    stdout: IO[bytes] | int,
-    identity: bytes | None = None,
-    advice: str = "Check age 1.3.0+ and file permissions.",
-) -> subprocess.CompletedProcess[bytes]:
-    try:
-        return subprocess.run(
-            command,
-            input=identity + b"\n" if identity is not None else None,
-            stdout=stdout,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-    except subprocess.CalledProcessError as exc:
-        raise TreageError(
-            f"{command[0]} failed with status {exc.returncode}. {advice}"
-        ) from exc
-    except OSError as exc:
-        raise TreageError(
-            f"{_io_reason(exc)}. Check {command[0]} on PATH. Install age 1.3.0 or later."
-        ) from exc
+class _AgeOperation(Enum):
+    GENERATE = auto()
+    VALIDATE = auto()
+    ENCRYPT = auto()
+    DECRYPT = auto()
 
 
-def _generate_identity() -> bytes:
-    result = _run_age(["age-keygen", "-pq"], stdout=subprocess.PIPE)
-    keys = [
-        line
-        for line in result.stdout.splitlines()
-        if line and not line.startswith(b"#")
-    ]
-    # Restrict the input to a single native identity. age verifies the checksum.
-    if len(keys) != 1 or not HYBRID_IDENTITY.fullmatch(keys[0]):
-        raise TreageError(
-            "Expected one hybrid identity from age-keygen. Check your age installation."
+class _Age:
+    def __init__(self, directory: str) -> None:
+        root = Path(directory)
+        suffix = ".exe" if os.name == "nt" else ""
+        self.age = root / ("age" + suffix)
+        self.keygen = root / ("age-keygen" + suffix)
+        if (
+            not root.is_absolute()
+            or not directory.isprintable()
+            or not all(
+                tool.is_file() and os.access(tool, os.X_OK)
+                for tool in (self.age, self.keygen)
+            )
+        ):
+            raise TreageError(
+                "Set TREAGE_AGE_DIR to an absolute directory containing executable "
+                "age and age-keygen."
+            )
+
+    def _run(
+        self,
+        operation: _AgeOperation,
+        *,
+        stdout: IO[bytes] | int,
+        identity: bytes | None = None,
+        source: Path | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        advice = "Check age 1.3.0+ and file permissions."
+        match operation:
+            case _AgeOperation.GENERATE if identity is None and source is None:
+                tool = self.keygen
+                command = [str(tool), "-pq"]
+            case _AgeOperation.VALIDATE if identity is not None and source is None:
+                tool = self.keygen
+                command = [str(tool), "-y"]
+                advice = (
+                    "Could not verify the recovered identity. "
+                    "Check that the Trezor wallet and metadata match."
+                )
+            case _AgeOperation.ENCRYPT | _AgeOperation.DECRYPT if (
+                identity is not None and source is not None
+            ):
+                tool = self.age
+                flag = "-e" if operation is _AgeOperation.ENCRYPT else "-d"
+                command = [str(tool), flag, "-i", "-", str(source.absolute())]
+                if operation is _AgeOperation.DECRYPT:
+                    advice = (
+                        "Check that the encrypted file and metadata match. "
+                        "The encrypted file may be damaged."
+                    )
+            case _:
+                raise ValueError("Invalid age operation")
+        try:
+            # Fixed tools and flags, absolute paths, no shell or PATH lookup.
+            # Private identities go through stdin only.
+            return subprocess.run(  # noqa: S603
+                command,
+                input=identity + b"\n" if identity is not None else None,
+                stdout=stdout,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise TreageError(
+                f"{tool.stem} failed with status {exc.returncode}. {advice}"
+            ) from exc
+        except OSError as exc:
+            raise TreageError(
+                f"{_io_reason(exc)}. Check {tool.stem} in TREAGE_AGE_DIR."
+            ) from exc
+
+    def generate_identity(self) -> bytes:
+        result = self._run(_AgeOperation.GENERATE, stdout=subprocess.PIPE)
+        keys = [
+            line
+            for line in result.stdout.splitlines()
+            if line and not line.startswith(b"#")
+        ]
+        # Restrict the input to a single native identity. age verifies the checksum.
+        if len(keys) != 1 or not HYBRID_IDENTITY.fullmatch(keys[0]):
+            raise TreageError(
+                "Expected one hybrid identity from age-keygen. Check your age installation."
+            )
+        return keys[0]
+
+    def validate_identity(self, identity: bytes) -> None:
+        self._run(_AgeOperation.VALIDATE, identity=identity, stdout=subprocess.DEVNULL)
+
+    def encrypt(self, source: Path, identity: bytes, output: IO[bytes]) -> None:
+        self._run(
+            _AgeOperation.ENCRYPT, source=source, identity=identity, stdout=output
         )
-    return keys[0]
+
+    def decrypt(self, source: Path, identity: bytes, output: IO[bytes]) -> None:
+        self._run(
+            _AgeOperation.DECRYPT, source=source, identity=identity, stdout=output
+        )
 
 
 def _hidden_input(prompt: str) -> str:
@@ -385,6 +452,7 @@ def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> Non
     if source.samefile(metadata):
         raise TreageError("Choose different paths for ciphertext and metadata.")
     encrypted, path, label, prompt = _read_metadata(metadata)
+    age = _Age(os.environ.get("TREAGE_AGE_DIR", ""))
     padded = _call_trezor(
         "decrypt", encrypted, path, label, ask_on_encrypt=prompt == "always"
     )
@@ -397,25 +465,9 @@ def _decrypt(source: Path, plaintext: Path | None, metadata: Path | None) -> Non
             "Invalid recovered identity. "
             "Check that the Trezor wallet and metadata match."
         )
-    _run_age(
-        ["age-keygen", "-y"],
-        identity=identity,
-        stdout=subprocess.DEVNULL,
-        advice=(
-            "Could not verify the recovered identity. "
-            "Check that the Trezor wallet and metadata match."
-        ),
-    )
+    age.validate_identity(identity)
     with _temporary_output(plaintext.parent) as data:
-        _run_age(
-            ["age", "-d", "-i", "-", str(source.absolute())],
-            identity=identity,
-            stdout=data,
-            advice=(
-                "Check that the encrypted file and metadata match. "
-                "The encrypted file may be damaged."
-            ),
-        )
+        age.decrypt(source, identity, data)
         _publish((data, plaintext))
 
 
@@ -433,7 +485,8 @@ def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> No
     if same_name and ciphertext.parent.samefile(metadata.parent):
         raise TreageError("Choose different paths for ciphertext and metadata.")
     label = f"Treage: private key for {source.name}"
-    identity = _generate_identity()
+    age = _Age(os.environ.get("TREAGE_AGE_DIR", ""))
+    identity = age.generate_identity()
     with (
         _temporary_output(ciphertext.parent) as data,
         _temporary_output(metadata.parent) as info,
@@ -443,11 +496,7 @@ def _encrypt(source: Path, ciphertext: Path | None, metadata: Path | None) -> No
             raise TreageError(
                 "Invalid encrypted private key. Check your Trezor and retry."
             )
-        _run_age(
-            ["age", "-e", "-i", "-", str(source.absolute())],
-            identity=identity,
-            stdout=data,
-        )
+        age.encrypt(source, identity, data)
         document = json.dumps(
             {
                 "version": 1,

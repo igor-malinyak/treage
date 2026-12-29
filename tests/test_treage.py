@@ -89,6 +89,13 @@ class FileTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = self.enterContext(TemporaryDirectory())
         self.enterContext(chdir(directory))
+        self.tools = Path(self.enterContext(TemporaryDirectory(prefix="age tools ")))
+        suffix = ".exe" if os.name == "nt" else ""
+        self.age = str(self.tools / ("age" + suffix))
+        self.keygen = str(self.tools / ("age-keygen" + suffix))
+        for tool in (self.age, self.keygen):
+            Path(tool).touch(mode=0o700)
+        self.enterContext(patch.dict(os.environ, TREAGE_AGE_DIR=str(self.tools)))
         self.source = Path("backup.zip")
         self.source.write_bytes(b"source")
         self.ciphertext = Path("backup.zip.age")
@@ -137,6 +144,28 @@ class FileTests(unittest.TestCase):
         raise AssertionError(args)
 
 
+class AgeTests(FileTests):
+    def test_only_age_operations_can_start_a_process(self) -> None:
+        tools = treage._Age(str(self.tools))
+        invalid: list[Any] = ["GENERATE", "-pq", Path(self.age), [self.keygen, "-pq"]]
+        for operation in invalid:
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                tools._run(operation, stdout=subprocess.PIPE)
+        self.subprocess_run.assert_not_called()
+
+    def test_rejects_inconsistent_age_inputs(self) -> None:
+        tools = treage._Age(str(self.tools))
+        with self.assertRaises(ValueError):
+            tools._run(
+                treage._AgeOperation.GENERATE, identity=IDENTITY, stdout=subprocess.PIPE
+            )
+        with self.assertRaises(ValueError):
+            tools._run(
+                treage._AgeOperation.DECRYPT, identity=IDENTITY, stdout=subprocess.PIPE
+            )
+        self.subprocess_run.assert_not_called()
+
+
 class PairingTests(FileTests):
     def setUp(self) -> None:
         super().setUp()
@@ -168,9 +197,9 @@ class PairingTests(FileTests):
     def process(
         self, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
-        if args[:2] == ["age-keygen", "-pq"]:
+        if args[:2] == [self.keygen, "-pq"]:
             return subprocess.CompletedProcess(args, 0, stdout=self.key)
-        if args[0] == "age":
+        if args[0] == self.age:
             kwargs["stdout"].write(b"ciphertext" if "-e" in args else b"source")
         return subprocess.CompletedProcess(args, 0)
 
@@ -248,7 +277,7 @@ class PairingTests(FileTests):
         self.assertEqual(self.invoke([str(self.source)]), 1)
         self.assertIn("treage -p", self.err.getvalue())
         self.assertNotIn(
-            "age", [call.args[0][0] for call in self.subprocess_run.call_args_list]
+            self.age, [call.args[0][0] for call in self.subprocess_run.call_args_list]
         )
         self.assertEqual(set(Path(".").iterdir()), {self.source})
         self.assertEqual(self.invoke(["-p"]), 0)
@@ -367,6 +396,12 @@ class PairingTests(FileTests):
 
 
 class DecryptionTests(FileTests):
+    def test_missing_age_configuration_stops_before_private_key_release(self) -> None:
+        del os.environ["TREAGE_AGE_DIR"]
+        self.assert_failure("TREAGE_AGE_DIR")
+        self.device.client.get_client.assert_not_called()
+        self.subprocess_run.assert_not_called()
+
     def test_age_writes_plaintext_in_the_physical_destination_directory(self) -> None:
         safe = Path("safe")
         (safe / "child").mkdir(parents=True)
@@ -444,12 +479,12 @@ class DecryptionTests(FileTests):
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
         self.assertNotIn(IDENTITY.decode(), str(kwargs.get("env")))
         self.assertTrue(kwargs["check"])
-        if args[0] == "age-keygen":
-            self.assertEqual(args, ["age-keygen", "-y"])
+        if args[0] == self.keygen:
+            self.assertEqual(args, [self.keygen, "-y"])
             self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
             return subprocess.CompletedProcess(args, 0)
         self.assertEqual(
-            args, ["age", "-d", "-i", "-", str(self.ciphertext.absolute())]
+            args, [self.age, "-d", "-i", "-", str(self.ciphertext.absolute())]
         )
         self.assertFalse(self.source.exists())
         self.assertEqual(os.fstat(kwargs["stdout"].fileno()).st_mode & 0o077, 0)
@@ -580,7 +615,7 @@ class DecryptionTests(FileTests):
 
     def test_bad_checksum_never_reaches_age(self) -> None:
         def reject(args: list[str], **kwargs: Any) -> None:
-            self.assertEqual(args, ["age-keygen", "-y"])
+            self.assertEqual(args, [self.keygen, "-y"])
             self.process(args, **kwargs)
             raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
 
@@ -592,7 +627,7 @@ class DecryptionTests(FileTests):
     ) -> None:
         def fail(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             result = self.process(args, **kwargs)
-            if args[0] == "age":
+            if args[0] == self.age:
                 raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
             return result
 
@@ -606,7 +641,7 @@ class DecryptionTests(FileTests):
     ) -> None:
         def fail(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             result = self.process(args, **kwargs)
-            if args[0] == "age":
+            if args[0] == self.age:
                 raise subprocess.CalledProcessError(17, args, stderr=IDENTITY)
             return result
 
@@ -705,6 +740,25 @@ class DecryptionTests(FileTests):
 
 
 class EncryptionTests(FileTests):
+    def test_age_needs_an_explicit_trusted_directory_even_with_tools_on_path(
+        self,
+    ) -> None:
+        os.environ["PATH"] = str(self.tools)
+        for value in (None, "", "relative"):
+            if value is None:
+                os.environ.pop("TREAGE_AGE_DIR")
+            else:
+                os.environ["TREAGE_AGE_DIR"] = value
+            self.assert_failure("TREAGE_AGE_DIR")
+            self.assertIn("absolute directory", self.err.getvalue())
+        self.subprocess_run.assert_not_called()
+        self.device.client.get_client.assert_not_called()
+
+    def test_incomplete_tool_directory_stops_before_key_generation(self) -> None:
+        Path(self.age).unlink()
+        self.assert_failure("TREAGE_AGE_DIR")
+        self.subprocess_run.assert_not_called()
+
     def test_missing_destination_directory_named_like_a_tool(self) -> None:
         for tool, name in [("age", "x"), ("age-keygen", "y")]:
             args = ["-o", f"{tool}/x", "-m", name, str(self.source)]
@@ -848,14 +902,14 @@ class EncryptionTests(FileTests):
     def process(
         self, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
-        if args[0] == "age-keygen":
-            self.assertEqual(args, ["age-keygen", "-pq"])
+        if args[0] == self.keygen:
+            self.assertEqual(args, [self.keygen, "-pq"])
             self.assertEqual(kwargs["stdout"], subprocess.PIPE)
             return subprocess.CompletedProcess(args, 0, stdout=self.key)
         if self.fail_age:
             kwargs["stdout"].write(b"partial")
             raise subprocess.CalledProcessError(1, args, stderr=IDENTITY)
-        self.assertEqual(args, ["age", "-e", "-i", "-", str(self.source.absolute())])
+        self.assertEqual(args, [self.age, "-e", "-i", "-", str(self.source.absolute())])
         self.assertEqual(kwargs["input"], self.expected_key + b"\n")
         kwargs["stdout"].write(b"ciphertext")
         return subprocess.CompletedProcess(args, 0)
@@ -1013,16 +1067,16 @@ class EncryptionTests(FileTests):
             return self.process(args, **kwargs)
 
         self.subprocess_run.side_effect = missing
-        for tool in ("age-keygen", "age"):
+        for tool in (self.keygen, self.age):
             with self.subTest(tool=tool):
-                self.assert_failure(f"Check {tool} on PATH")
+                self.assert_failure("TREAGE_AGE_DIR")
         self.subprocess_run.side_effect = self.process
         with patch.dict("sys.modules", trezorlib=None):
             self.assert_failure("trezor")
 
     def test_failed_commands_discard_partial_results_and_hide_diagnostics(self) -> None:
         self.subprocess_run.side_effect = subprocess.CalledProcessError(
-            17, ["age-keygen", "-pq"], stderr=IDENTITY
+            17, [self.keygen, "-pq"], stderr=IDENTITY
         )
         self.assert_failure("age-keygen")
         self.assertIn("status 17", self.err.getvalue())
@@ -1105,7 +1159,7 @@ class EncryptionTests(FileTests):
         def interrupted(
             args: list[str], **kwargs: Any
         ) -> subprocess.CompletedProcess[bytes]:
-            if args[0] == "age":
+            if args[0] == self.age:
                 kwargs["stdout"].write(b"partial")
                 raise KeyboardInterrupt
             return self.process(args, **kwargs)

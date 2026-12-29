@@ -40,9 +40,12 @@ python3 -m pip install .
 
 [venv]: https://packaging.python.org/en/latest/guides/installing-using-pip-and-virtual-environments/
 
-- [age and age-keygen](https://github.com/FiloSottile/age#installation)
-  1.3.0 or later with hybrid identity support, both on your PATH for
-  encryption and decryption.
+### Configure age
+
+For all installation methods, install [age and age-keygen](https://github.com/FiloSottile/age#installation)
+1.3.0 or later separately. Set `TREAGE_AGE_DIR` to the absolute path of the
+directory containing both executables. Make sure you trust both programs.
+Encryption and decryption require this environment variable.
 
 ## Connect a Trezor
 
