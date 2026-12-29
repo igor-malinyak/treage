@@ -185,6 +185,9 @@ them before starting. Avoid changing the files or output paths until the
 operation finishes. An interrupted encryption may leave only one of the
 two files.
 
+See the [threat model](https://github.com/igor-malinyak/treage/blob/main/docs/security/threat-model.md)
+for the review scope and assumptions.
+
 Treage 0.1.0 ([`26d2dfc`](https://github.com/igor-malinyak/treage/commit/26d2dfce3240645b792ccbce38ebf4854c3f747c))
 was tested with a Trezor Safe 7 over USB and Bluetooth on macOS
 27.2.1 (arm64) with Python 3.13.18, trezor 0.20.2 and age and age-keygen 1.4.0.
