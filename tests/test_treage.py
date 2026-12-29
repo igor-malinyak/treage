@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import unittest
 import warnings
 from contextlib import chdir, redirect_stderr, redirect_stdout
@@ -22,24 +23,44 @@ import treage
 
 
 class CommandTests(unittest.TestCase):
-    def test_help_and_version_need_no_dependencies(self) -> None:
-        with patch.dict("sys.modules", trezorlib=None), patch("subprocess.run") as run:
-            for flag, text in [("--help", "--encrypt"), ("--version", "treage")]:
-                with (
-                    redirect_stdout(io.StringIO()) as out,
-                    self.assertRaises(SystemExit) as exit,
-                ):
-                    treage.main([flag])
-                self.assertEqual(exit.exception.code, 0)
-                self.assertIn(text, out.getvalue())
-                if flag == "--help":
-                    self.assertIn("--output", out.getvalue())
-                    self.assertIn("--metadata", out.getvalue())
-                    self.assertIn("-p, --pair", out.getvalue())
-                    self.assertIn("-f, --forget", out.getvalue())
-                    self.assertIn("treage -p", out.getvalue())
-                    self.assertIn("THP", out.getvalue())
-            run.assert_not_called()
+    def _run_without_dependencies(self, flag: str) -> str:
+        blocked = {
+            name: None
+            for name in sys.modules
+            if name == "trezorlib" or name.startswith("trezorlib.")
+        }
+        with (
+            patch.dict(sys.modules, blocked),
+            patch("subprocess.run") as run,
+            redirect_stdout(io.StringIO()) as out,
+            self.assertRaises(SystemExit) as exit,
+        ):
+            treage.main([flag])
+        self.assertEqual(exit.exception.code, 0)
+        run.assert_not_called()
+        return out.getvalue()
+
+    def test_version_needs_no_dependencies(self) -> None:
+        for flag in ("-v", "--version"):
+            output = self._run_without_dependencies(flag)
+            self.assertEqual(output, f"treage {treage.__version__}\n")
+
+    def test_help_lists_all_options_without_dependencies(self) -> None:
+        for flag in ("-h", "--help"):
+            help_text = self._run_without_dependencies(flag)
+            for option in (
+                "-h, --help",
+                "-v, --version",
+                "-e, --encrypt",
+                "-d, --decrypt",
+                "-p, --pair",
+                "-f, --forget",
+            ):
+                self.assertIn(option, help_text)
+            self.assertRegex(help_text, r"-o(?: OUTPUT)?, --output OUTPUT")
+            self.assertRegex(help_text, r"-m(?: METADATA)?, --metadata METADATA")
+            self.assertIn("treage -p", help_text)
+            self.assertIn("THP", help_text)
 
 
 IDENTITY = b"AGE-SECRET-KEY-PQ-1" + b"Q" * 58
@@ -260,7 +281,7 @@ class PairingTests(FileTests):
     def test_forget_requires_trezorlib(self) -> None:
         with patch.dict("sys.modules", {"trezorlib.cli.credentials": None}):
             self.assertEqual(self.invoke(["-f"]), 1)
-        self.assertIn("trezor~=0.20.1", self.err.getvalue())
+        self.assertIn("Reinstall Treage", self.err.getvalue())
 
     def test_error_reading_a_matched_credential_is_reported_safely(self) -> None:
         entry = MagicMock(trezor_pubkey=self.credential.trezor_pubkey)

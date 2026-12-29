@@ -1,5 +1,7 @@
 """Encrypt or decrypt one file with age and Trezor."""
 
+__version__ = "1.0.0"
+
 import argparse
 import getpass
 import json
@@ -21,7 +23,7 @@ if TYPE_CHECKING:
     from trezorlib.client import TrezorClient
     from trezorlib.thp.credentials import Credential
 
-INSTALL_TREZOR = "Install trezor~=0.20.1 in this Python environment."
+INSTALL_TREZOR = "Reinstall Treage with its trezor dependency."
 DERIVATION_PATH = "m/10011'/0'"
 MAX_METADATA_BYTES = 1024 * 1024
 HYBRID_IDENTITY = re.compile(rb"AGE-SECRET-KEY-PQ-1[AC-HJ-NP-Z02-9]{58}")
@@ -479,7 +481,9 @@ def main(argv: list[str] | None = None) -> int:
             "Trezor–Host Protocol (THP)."
         ),
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    parser.add_argument(
+        "-v", "--version", action="version", version=f"%(prog)s {__version__}"
+    )
     operations = parser.add_mutually_exclusive_group()
 
     def add_operation(
