@@ -1,0 +1,344 @@
+name: Release
+run-name: Release ${{ inputs.candidate }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed candidate tag (vX.Y.ZrcN)
+        required: true
+        type: string
+
+concurrency:
+  group: treage-release
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: &owner >-
+      github.ref == 'refs/heads/main' && github.repository == 'igor-malinyak/treage' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      attempt: ${{ steps.tag.outputs.attempt }}
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.source.outputs.version }}
+      review: ${{ steps.evidence.outputs.review }}
+      notes_digest: ${{ steps.evidence.outputs.notes_digest }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release app configuration
+        env:
+          READY: ${{ vars.RELEASE_APP_CLIENT_ID != '' && secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$READY" != true ]]
+          then
+            echo "::error::Configure RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY in release"
+            exit 1
+          fi
+      - name: Resolve the candidate and verify the package version
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC: ${{ inputs.candidate }}
+        shell: bash
+        run: |
+          [[ "$RC" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)rc[1-9][0-9]*$ ]] || {
+            echo "::error::Expected a candidate tag such as v1.0.0rc1"
+            exit 1
+          }
+          version=${BASH_REMATCH[1]}
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RC" |
+            jq -er '.object | select(.type == "commit") | .sha')
+          gh api "repos/$GITHUB_REPOSITORY/contents/src/treage.py?ref=$sha" --jq .content |
+            base64 --decode > candidate.py
+          test "$(python3 .github/scripts/version.py candidate.py)" = "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - &download-review
+        name: Download the Codex Security files from the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC: ${{ inputs.candidate }}
+        run: gh release download "$RC" -p report.md -p scan-manifest.json -p findings.json
+      - name: Verify the candidate record, release notes and Codex Security scan
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC: ${{ inputs.candidate }}
+          SHA: ${{ steps.source.outputs.sha }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RC" |
+            python3 .github/scripts/review.py >> "$GITHUB_OUTPUT"
+      - name: Verify the recorded candidate run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC: ${{ inputs.candidate }}
+          SHA: ${{ steps.source.outputs.sha }}
+          RUN_ID: ${{ steps.evidence.outputs.run }}
+        shell: bash
+        run: |
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          gh api "$run" | jq -e --arg sha "$SHA" '
+            .path == ".github/workflows/candidate.yml" and .event == "workflow_dispatch"
+            and .head_branch == "main" and .head_sha == $sha and .conclusion == "success"'
+          gh api "$run/jobs" | jq -e --arg job "Record $RC" '
+            any(.jobs[]; .name == $job and .conclusion == "success")'
+      - name: Select the stable tag for the reviewed commit
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.source.outputs.version }}
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION" |
+            python3 .github/scripts/tag.py stable >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Create or verify the stable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.source.outputs.sha }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          CREATE: ${{ steps.tag.outputs.create }}
+        shell: bash
+        run: |
+          if [[ "$CREATE" == yes ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" |
+            jq -e --arg sha "$SHA" '.object.type == "commit" and .object.sha == $sha'
+
+  checks:
+    needs: prepare
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      sha: ${{ needs.prepare.outputs.sha }}
+
+  pypi:
+    if: *owner
+    needs: [prepare, checks]
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - &fresh
+        name: Require a complete release run for this attempt
+        env:
+          PREPARED: ${{ needs.prepare.outputs.attempt }}
+        run: |
+          if [[ "$PREPARED" != "$GITHUB_RUN_ATTEMPT" ]]
+          then
+            echo "::error::Use Re-run all jobs to verify the candidate and both distributions again."
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v8.0.2
+        with: &packages
+          artifact-ids: ${{ needs.checks.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify any previously published files and stage missing files
+        id: stage
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 .github/scripts/pypi.py stage >> "$GITHUB_OUTPUT"
+      - name: Publish checked distributions with Trusted Publishing
+        if: steps.stage.outputs.publish == 'yes'
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: to-publish/
+
+  verify:
+    if: *owner
+    needs: [prepare, checks, pypi]
+    environment: release
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with: *packages
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Verify public PyPI metadata and SHA-256 digests
+        run: python3 .github/scripts/pypi.py verify
+      - name: Install from PyPI with pip
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -m venv pip-env
+          pip-env/bin/python -m pip install "treage==$VERSION"
+          pip-env/bin/treage -v > pip-version
+          diff -u <(echo "treage $VERSION") pip-version
+      - name: Install from PyPI with pipx
+        working-directory: ${{ runner.temp }}
+        run: |
+          export PIPX_HOME="$PWD/pipx" PIPX_BIN_DIR="$PWD/pipx-bin"
+          pipx install "treage==$VERSION"
+          pipx-bin/treage -v > pipx-version
+          diff -u <(echo "treage $VERSION") pipx-version
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Install from PyPI with uv
+        working-directory: ${{ runner.temp }}
+        run: |
+          export UV_TOOL_DIR="$PWD/uv-tools" UV_TOOL_BIN_DIR="$PWD/uv-bin"
+          uv tool install "treage==$VERSION"
+          uv-bin/treage -v > uv-version
+          diff -u <(echo "treage $VERSION") uv-version
+
+  github:
+    if: *owner
+    needs: [prepare, checks, verify]
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      RC: ${{ inputs.candidate }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      REVIEW: ${{ needs.prepare.outputs.review }}
+      NOTES_DIGEST: ${{ needs.prepare.outputs.notes_digest }}
+    steps:
+      - *fresh
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v8.0.2
+        with: *packages
+      - *download-review
+      - name: Check the final source archive and prepare the reviewed files
+        shell: bash
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$SHA"
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RC" --jq .object.sha)" = "$SHA"
+          curl -fsSL "$GITHUB_SERVER_URL/$GH_REPO/archive/refs/tags/$TAG.tar.gz" |
+            tar -tzf - | grep -Fx "treage-$VERSION/README.md"
+          jq -r 'to_entries[] | "\(.value)  \(.key)"' <<< "$REVIEW" | sha256sum --check
+          for file in report.md scan-manifest.json findings.json
+          do
+            mv "$file" "codex-security-$file"
+          done
+      - name: Verify the prerelease description has not changed since approval
+        shell: bash
+        run: |
+          gh api "repos/$GH_REPO/releases/tags/$RC" | jq -j .body > notes.md
+          echo "$NOTES_DIGEST  notes.md" | sha256sum --check || {
+            echo "::error::The prerelease description changed. Review it and rerun Release."
+            exit 1
+          }
+      - name: Prepare the GitHub release draft and stage missing attachments
+        id: stage
+        shell: bash
+        run: |
+          review="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$TAG/codex-security"
+          pypi="https://pypi.org/project/treage/$VERSION/"
+          cat >> notes.md <<EOF
+
+
+          [PyPI]($pypi)
+
+          ## Security review
+
+          OpenAI Codex Security · [Report]($review-report.md) · [Scan manifest]($review-scan-manifest.json) · [Findings]($review-findings.json)
+          EOF
+          if ! gh release view "$TAG" --json url --jq .url
+          then
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file notes.md
+          fi
+          gh release view "$TAG" --json isDraft,isPrerelease,assets |
+            python3 .github/scripts/assets.py stage >> "$GITHUB_OUTPUT"
+      - name: Upload missing attachments
+        if: steps.stage.outputs.publish == 'yes'
+        run: gh release upload "$TAG" to-publish/*
+      - name: Verify all attachments before publishing
+        shell: bash
+        run: |
+          gh release view "$TAG" --json isDraft,isPrerelease,assets |
+            python3 .github/scripts/assets.py verify
+      - name: Publish the verified draft
+        if: steps.stage.outputs.draft == 'yes'
+        run: gh release edit "$TAG" --notes-file notes.md --draft=false
+      - name: Verify the published release and record both URLs
+        shell: bash
+        run: |
+          pypi="https://pypi.org/project/treage/$VERSION/"
+          gh api "repos/$GH_REPO/releases/tags/$TAG" |
+            jq -e --rawfile expected notes.md '
+              def normalized: gsub("\r\n"; "\n") | sub("\n+$"; "");
+              .immutable and (.draft == false) and (.prerelease == false)
+              and ((.body | normalized) == ($expected | normalized))' || {
+                echo "::error::Check the published release status and notes against the approved prerelease."
+                exit 1
+              }
+          url=$(gh release view "$TAG" --json url --jq .url)
+          echo "[$TAG]($url) · [PyPI]($pypi) · $SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  bump-version:
+    name: Bump version
+    if: *owner
+    needs: [prepare, github]
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - *fresh
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Issue a token for this repository only
+        id: app
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Increment the patch version directly on main if still current
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          path="repos/$GH_REPO/contents/src/treage.py"
+          gh api "$path?ref=main" | python3 .github/scripts/version.py bump "$VERSION" > update.json
+          if [[ -s update.json ]]; then
+            gh api --method PUT "$path" --input update.json --jq .commit.html_url
+          else
+            echo "The version on main already changed. Skipping the bump."
+          fi

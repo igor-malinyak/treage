@@ -1,0 +1,91 @@
+name: Create release candidate
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: treage-release
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/main' && github.repository == 'igor-malinyak/treage'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select the candidate tag for this commit
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          VERSION=$(python3 .github/scripts/version.py src/treage.py)
+          export VERSION
+          gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION" |
+            python3 .github/scripts/tag.py candidate >> "$GITHUB_OUTPUT"
+      - name: Create or verify the candidate tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          CREATE: ${{ steps.tag.outputs.create }}
+        shell: bash
+        run: |
+          if [[ "$CREATE" == yes ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" |
+            jq -e --arg sha "$SHA" '.object.type == "commit" and .object.sha == $sha'
+
+  checks:
+    needs: candidate
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      tag: ${{ needs.candidate.outputs.tag }}
+      sha: ${{ needs.candidate.outputs.sha }}
+
+  draft:
+    name: Record ${{ needs.candidate.outputs.tag }}
+    needs: [candidate, checks]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Prepare the prerelease draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.candidate.outputs.tag }}
+          SHA: ${{ needs.candidate.outputs.sha }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$SHA"
+          run="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          if ! gh release view "$TAG" --json url --jq .url
+          then
+            gh release create "$TAG" --verify-tag --draft --prerelease --title "$TAG" \
+              --notes "Candidate [$TAG]($GITHUB_SERVER_URL/$GH_REPO/tree/$TAG) · $SHA · [Checks]($run)"
+          fi
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          Open [Releases]($GITHUB_SERVER_URL/$GH_REPO/releases) and edit the draft for $TAG.
+          Release notes are optional here. Add them to the prerelease description before running Release.
+          Keep the generated candidate line. Review the cloud or local Codex Security scan of $SHA.
+          If rejected, leave the draft without attachments. Create and scan a new RC after fixes.
+          If approved, the owner checks that the files are safe to share, attaches only the original
+          report.md, scan-manifest.json and findings.json, then publishes the prerelease.
+          EOF
