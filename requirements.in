@@ -1,1 +1,2 @@
+# See docs/releasing.md for how to update requirements.txt.
 trezor[ble]~=0.20.1
