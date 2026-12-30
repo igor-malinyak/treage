@@ -1,0 +1,162 @@
+name: Release checks
+
+on:
+  workflow_call:
+    outputs:
+      artifact:
+        value: ${{ jobs.packages.outputs.artifact }}
+    inputs:
+      tag:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Verify release tag
+    runs-on: ubuntu-24.04
+    environment: &check-environment
+      name: ${{ contains(inputs.tag, 'rc') && 'checks' || 'release' }}
+      deployment: false
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify tag, commit and CLI version
+        id: source
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(rc[1-9][0-9]*)?$ ]] || {
+            echo "::error::Expected vX.Y.Z or vX.Y.ZrcN with N starting at 1"
+            exit 1
+          }
+          version="${BASH_REMATCH[1]}"
+          printf 'Tag `%s` · Expected commit `%s`\n' "$TAG" "$SHA" >> "$GITHUB_STEP_SUMMARY"
+          diff -u <(echo "$SHA") <(git rev-parse HEAD)
+          python3 src/treage.py -v > "$RUNNER_TEMP/version"
+          diff -u <(echo "treage $version") "$RUNNER_TEMP/version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: source
+    uses: ./.github/workflows/commit-checks.yml
+    with:
+      sha: ${{ inputs.sha }}
+      stable: ${{ !contains(inputs.tag, 'rc') }}
+
+  codeql:
+    needs: source
+    name: CodeQL
+    runs-on: ubuntu-24.04
+    environment: *check-environment
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4.39.7
+        with:
+          languages: python, actions
+      - uses: github/codeql-action/analyze@v4.39.7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          sha: ${{ inputs.sha }}
+
+  packages:
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    name: Build and verify packages
+    needs: [source, checks, codeql]
+    runs-on: ubuntu-24.04
+    environment: *check-environment
+    env:
+      EXPECTED_VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Install pinned build tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/python" -m pip install -r .github/build-requirements.txt
+      - name: Build wheel and sdist
+        shell: bash
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          "$RUNNER_TEMP/build/bin/python" -m build --no-isolation
+          # setuptools timestamps the sdist on every build. Keep retries byte-stable.
+          mkdir "$RUNNER_TEMP/source"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/source"
+          tar --sort=name --format=pax --mtime="@$SOURCE_DATE_EPOCH" \
+            --pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f \
+            --owner=0 --group=0 --numeric-owner -C "$RUNNER_TEMP/source" \
+            -cf - "treage-$EXPECTED_VERSION" | gzip -n > "dist/treage-$EXPECTED_VERSION.tar.gz"
+      - name: Install validation tools separately
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -m venv audit
+          audit/bin/python -m pip install twine==7.0.0 pip-audit
+      - name: Check package metadata and description
+        run: '"$RUNNER_TEMP/audit/bin/python" -m twine check --strict dist/*.whl dist/*.tar.gz'
+      - parallel:
+          - name: Install wheel
+            id: wheel
+            working-directory: ${{ runner.temp }}
+            run: |
+              python3 -m venv wheel
+              wheel/bin/python -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
+          - name: Install sdist
+            id: sdist
+            working-directory: ${{ runner.temp }}
+            run: |
+              python3 -m venv sdist
+              sdist/bin/python -m pip install \
+                --build-constraint "$GITHUB_WORKSPACE/.github/build-requirements.txt" \
+                "$GITHUB_WORKSPACE"/dist/*.tar.gz
+      - parallel:
+          - name: Verify wheel CLI and dependencies
+            if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+            working-directory: ${{ runner.temp }}/wheel
+            run: &verify-installation |
+              bin/python -c 'from importlib.metadata import version; print(version("treage"))' > installed
+              diff -u <(echo "$EXPECTED_VERSION") installed
+              bin/treage -v > version
+              diff -u <(echo "treage $EXPECTED_VERSION") version
+              bin/python -m pip check
+          - name: Verify sdist CLI and dependencies
+            if: ${{ !cancelled() && steps.sdist.outcome == 'success' }}
+            working-directory: ${{ runner.temp }}/sdist
+            run: *verify-installation
+          - name: Audit wheel dependencies
+            if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+            working-directory: ${{ runner.temp }}
+            run: audit/bin/pip-audit --path wheel/lib/python*/site-packages
+          - name: Audit sdist dependencies
+            if: ${{ !cancelled() && steps.sdist.outcome == 'success' }}
+            working-directory: ${{ runner.temp }}
+            run: audit/bin/pip-audit --path sdist/lib/python*/site-packages
+      - name: Upload verified packages
+        id: upload
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: treage-${{ inputs.tag }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error

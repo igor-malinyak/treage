@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "treage"
+dynamic = ["version", "dependencies"]
+description = "Encrypt and decrypt files with age and a Trezor."
+readme = "README.md"
+license = "Unlicense"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+
+[project.scripts]
+treage = "treage:main"
+
+[project.urls]
+Repository = "https://github.com/igor-malinyak/treage"
+Issues = "https://github.com/igor-malinyak/treage/issues"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["treage"]
+
+[tool.setuptools.dynamic]
+version = {attr = "treage.__version__"}
+dependencies = {file = ["requirements.txt"]}

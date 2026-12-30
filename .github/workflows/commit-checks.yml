@@ -1,0 +1,59 @@
+name: Commit checks
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      stable:
+        type: boolean
+        default: false
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Commit checks (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.stable && 'release' || 'checks' }}
+      deployment: false
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.x"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          check-latest: true
+      - uses: astral-sh/setup-uv@v10.4.2
+        if: matrix.python == '3.11'
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Verify pinned runtime dependencies
+        if: matrix.python == '3.11'
+        run: |
+          test -s requirements.txt
+          uv pip compile requirements.in --universal --python-version 3.11 --no-strip-extras -o requirements.txt
+          git diff --exit-code -- requirements.txt
+      - name: Install Treage and development tools
+        run: python3 -m pip install . ruff ty
+      - name: Run unit tests
+        run: python3 -m unittest
+      - name: Test release decisions
+        run: python3 -m unittest discover -s .github/scripts
+      - name: Lint
+        run: ruff check .
+      - name: Check formatting
+        run: ruff format --check .
+      - name: Check types
+        run: ty check .

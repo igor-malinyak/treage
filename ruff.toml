@@ -2,4 +2,4 @@ line-length = 88
 
 [lint]
 # Require parameter and return annotations without banning explicit Any.
-extend-select = ["ANN0", "ANN2", "I"]
+extend-select = ["ANN0", "ANN2", "I", "S"]
